@@ -1533,16 +1533,29 @@ const POSModule = {
     async _persistOrderInBackground(savedOrder) {
         this.isSavingOrder = true;
         try {
+            // Tạo 2 dòng audit log trước để gộp vào cùng 1 lần đồng bộ (tránh gửi lại 19MB lần 2 sau 500ms)
+            let auditLogs = [];
+            if (!savedOrder._auditLogged && window.Store && typeof Store.logAction === 'function') {
+                savedOrder._auditLogged = true;
+                const staffName = savedOrder.pharmacist || 'ADMIN';
+                const log1 = Store.logAction('Hóa đơn', `Tạo hóa đơn: ${savedOrder.id}, bảng giá: Bảng giá chung, Thuế: Tắt thuế, giá trị: ${AppUtils.formatVND(savedOrder.totalAmount)}, khách hàng: ${savedOrder.customerName || 'Khách vãng lai'}`, staffName, 'create', { skipPersist: true });
+                const log2 = Store.logAction('Phiếu thu', `Tạo phiếu thu: TTHD${savedOrder.id.replace('HD','')}, cho hóa đơn: ${savedOrder.id}, với giá trị: ${AppUtils.formatVND(savedOrder.totalAmount)}`, staffName, 'create', { skipPersist: true });
+                if (log1) auditLogs.push(log1);
+                if (log2) auditLogs.push(log2);
+                const meta = Store._pendingFastOrderMetaMap ? Store._pendingFastOrderMetaMap.get(savedOrder.id) : null;
+                if (meta && auditLogs.length > 0) meta.auditLogs = auditLogs;
+            }
+
             let saveSuccess = true;
-            if (window.Store && typeof Store.persistImmediately === 'function') {
+            if (window.Store && typeof Store.persistOrderFast === 'function') {
+                saveSuccess = await Store.persistOrderFast(savedOrder, auditLogs);
+            } else if (window.Store && typeof Store.persistImmediately === 'function') {
                 saveSuccess = await Store.persistImmediately();
             }
 
             if (saveSuccess) {
                 this.pendingCheckoutOrder = null;
                 this.updateReceiptSyncStatus('saved', savedOrder);
-                Store.logAction('Hóa đơn', `Tạo hóa đơn: ${savedOrder.id}, bảng giá: Bảng giá chung, Thuế: Tắt thuế, giá trị: ${AppUtils.formatVND(savedOrder.totalAmount)}, khách hàng: ${savedOrder.customerName || 'Khách vãng lai'}`, savedOrder.pharmacist || 'ADMIN', 'create');
-                Store.logAction('Phiếu thu', `Tạo phiếu thu: TTHD${savedOrder.id.replace('HD','')}, cho hóa đơn: ${savedOrder.id}, với giá trị: ${AppUtils.formatVND(savedOrder.totalAmount)}`, savedOrder.pharmacist || 'ADMIN', 'create');
             } else {
                 this.pendingCheckoutOrder = savedOrder;
                 this.updateReceiptSyncStatus('error', savedOrder);

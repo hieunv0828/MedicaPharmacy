@@ -532,10 +532,15 @@ const App = {
             const reader = new FileReader();
             reader.onload = async (e) => {
                 const content = e.target.result;
-                const res = Store.importBackupJSON(content);
+                const res = Store.importBackupJSON(content, { skipSchedule: true });
                 if (res.success) {
                     if (Store.isServerMode && typeof Store.persistImmediately === 'function') {
-                        await Store.persistImmediately();
+                        const savedOk = await Store.persistImmediately({ forceShrink: true });
+                        if (savedOk === false) {
+                            alert('Lỗi: Không thể đồng bộ dữ liệu phục hồi lên máy chủ! Vui lòng kiểm tra kết nối máy chủ rồi thử lại.');
+                            resolve(false);
+                            return;
+                        }
                     }
                     alert('Phục hồi dữ liệu từ file thành công! Trang web sẽ được làm mới.');
                     window.location.reload();

@@ -488,6 +488,76 @@ try {
                 if ($c -ne 200) { throw "Concurrent request tra ve ma $c" }
             }
         }
+
+        Run-BackendTest "BK-09" "Incremental Fast Save: POST /api/orders ghi nhanh, idempotent clientTxId va chan 409 version_conflict" {
+            $cur = (Invoke-HttpRaw "$baseUrl/api/database").Content | ConvertFrom-Json
+            $initVer = [long]$cur.version
+            $txId = "tx_fast_bk09_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            $curYear = (Get-Date).ToString("yyyy")
+            $createdAt = "$curYear-11-28T10:15:00+07:00"
+
+            $incPayload = @{
+                baseVersion = $initVer
+                order = @{
+                    id = "HD_FAST_BK09"
+                    clientTxId = $txId
+                    createdAt = $createdAt
+                    paymentMethod = "cash"
+                    customerName = "Khach Fast BK09"
+                    customerPhone = "0988777666"
+                    totalAmount = 200000
+                    items = @(@{ medicineId = "SP1"; medicineName = "Thuoc 1"; unit = "Hộp"; quantity = 2; price = 100000 })
+                }
+                voucher = @{
+                    id = "PT_FAST_BK09"
+                    type = "receipt"
+                    paymentMethod = "cash"
+                    category = "Thu tiền bán thuốc"
+                    amount = 200000
+                    refId = "HD_FAST_BK09"
+                    createdAt = $createdAt
+                }
+                customer = @{
+                    id = "KH_BK09"
+                    name = "Khach Fast BK09"
+                    phone = "0988777666"
+                    points = 2
+                    totalSpent = 200000
+                    ordersCount = 1
+                }
+                stockDeltas = @(@{ medicineId = "SP1"; deltaUnits = -20 })
+                auditLogs = @(@{ id = "AUDIT_BK09_1"; staff = "ADMIN"; feature = "Hóa đơn"; details = "Fast BK09"; timestamp = $createdAt; actionType = "create" })
+            }
+
+            $rInc = Invoke-HttpRaw -Url "$baseUrl/api/orders" -Method "POST" -Body ($incPayload | ConvertTo-Json -Depth 6 -Compress) -Headers @{ "X-Base-Version" = "$initVer" }
+            if ($rInc.StatusCode -ne 200) { throw "POST /api/orders failed ($($rInc.StatusCode)): $($rInc.Content)" }
+            $incObj = $rInc.Content | ConvertFrom-Json
+            if (-not $incObj.fastPath) { throw "Response thieu fastPath=true" }
+            if ([long]$incObj.version -le $initVer) { throw "Version khong tang sau POST /api/orders ($($incObj.version) <= $initVer)" }
+
+            # Idempotent retry với cùng clientTxId (kể cả dùng lại baseVersion cũ do rớt mạng)
+            $rDup = Invoke-HttpRaw -Url "$baseUrl/api/orders" -Method "POST" -Body ($incPayload | ConvertTo-Json -Depth 6 -Compress) -Headers @{ "X-Base-Version" = "$initVer" }
+            if ($rDup.StatusCode -ne 200) { throw "Retry cung clientTxId phai tra 200 idempotent, thuc te: $($rDup.StatusCode)" }
+            $dupObj = $rDup.Content | ConvertFrom-Json
+            if (-not $dupObj.deduplicated) { throw "Retry cung clientTxId phai tra deduplicated=true" }
+
+            # Gửi đơn KHÁC nhưng version CŨ -> phải bị chặn 409
+            $incPayload.order.id = "HD_STALE_BK09"
+            $incPayload.order.clientTxId = "tx_stale_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            $rStale = Invoke-HttpRaw -Url "$baseUrl/api/orders" -Method "POST" -Body ($incPayload | ConvertTo-Json -Depth 6 -Compress) -Headers @{ "X-Base-Version" = "$initVer" }
+            if ($rStale.StatusCode -ne 409) { throw "Ky vong 409 cho baseVersion cu nhung nhan $($rStale.StatusCode)" }
+
+            # Kiểm tra dữ liệu thực tế trên server sau fast save (không bị trừ kho 2 lần, không trùng đơn)
+            $after = (Invoke-HttpRaw "$baseUrl/api/database").Content | ConvertFrom-Json
+            $matchedOrders = @($after.orders | Where-Object { $_.id -eq "HD_FAST_BK09" })
+            if ($matchedOrders.Count -ne 1) { throw "Ky vong dung 1 don HD_FAST_BK09, thuc te: $($matchedOrders.Count)" }
+            $sp1 = $after.medicines | Where-Object { $_.id -eq "SP1" } | Select-Object -First 1
+            if ([double]$sp1.stockUnits -ne 80) { throw "Ton kho SP1 sau khi tru -20 phai la 80 (khong tru 2 lan), thuc te: $($sp1.stockUnits)" }
+            $matchedVouchers = @($after.vouchers | Where-Object { $_.id -eq "PT_FAST_BK09" })
+            if ($matchedVouchers.Count -ne 1) { throw "Ky vong dung 1 phieu thu PT_FAST_BK09, thuc te: $($matchedVouchers.Count)" }
+            $matchedAudit = @($after.auditLog | Where-Object { $_.id -eq "AUDIT_BK09_1" })
+            if ($matchedAudit.Count -ne 1) { throw "Ky vong co 1 audit log AUDIT_BK09_1, thuc te: $($matchedAudit.Count)" }
+        }
     }
 
     if ($IncludeDataAudit -and -not $SkipDataAudit) {

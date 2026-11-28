@@ -199,8 +199,8 @@ namespace MedicaPharmacy.Installer
 
             chkUpdateDatabase = new CheckBox
             {
-                Text = "Nạp cơ sở dữ liệu thật từ bộ cài (Tự động sao lưu dữ liệu cũ)",
-                Checked = true,
+                Text = "Nạp / Ghi đè cơ sở dữ liệu từ bộ cài (Bỏ chọn để giữ nguyên DB cũ khi cài đè)",
+                Checked = false,
                 Location = new Point(20, 108),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),

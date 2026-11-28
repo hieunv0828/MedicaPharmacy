@@ -41,6 +41,10 @@ class DataStore {
         this._pendingLocalStockInIds = new Set(); // Tập hợp mã phiếu nhập kho cục bộ đang chờ commit máy chủ
         this._pendingLocalReturnIds = new Set(); // Tập hợp mã trả hàng lẻ cục bộ đang chờ commit máy chủ
         this._pendingCancelledOrders = new Map(); // Tập hợp đơn đã hủy cục bộ đang chờ xác nhận từ máy chủ
+        this._pendingFastOrderMetaMap = new Map(); // Metadata ghi đơn tăng dần (/api/orders)
+        this._hasUnpersistedFullChanges = false;
+        this._forceShrinkOnNextUpload = false;
+        this._incrementalOrdersUnsupported = false;
         this._activeUploadPromise = null;
         this._bgSyncPromise = null;
 
@@ -483,7 +487,24 @@ class DataStore {
         return await this._bgSyncPromise;
     }
 
-    async uploadDatabaseToServer(fullDb) {
+    _writeStorageBounded(key, data, sliceLimit = 100) {
+        if (data === undefined || data === null) return;
+        try {
+            let payload = data;
+            if (this.isServerMode && this._loadedFromServer && sliceLimit > 0 && Array.isArray(data) && data.length > sliceLimit) {
+                payload = data.slice(0, sliceLimit);
+            }
+            localStorage.setItem(key, JSON.stringify(payload));
+        } catch (e) {
+            if (sliceLimit > 0 && Array.isArray(data) && data.length > sliceLimit) {
+                try {
+                    localStorage.setItem(key, JSON.stringify(data.slice(0, sliceLimit)));
+                } catch (_) {}
+            }
+        }
+    }
+
+    async uploadDatabaseToServer(fullDb, options = {}) {
         if (!this.isServerMode) return false;
         // Tuần tự hóa các yêu cầu upload bằng chuỗi Promise FIFO (Batch 8: Issue 5 & Batch 9: Issue 5 & Batch 10: Issue 5)
         const prevChain = this._uploadChain || Promise.resolve();
@@ -500,7 +521,7 @@ class DataStore {
             // Tuyệt đối không dùng snapshot cũ từ trước khi chờ để tránh lỗi 409 phiên bản cũ
             const safeDb = this.getCurrentFullDatabase();
 
-            return await this._doUploadDatabaseToServer(safeDb);
+            return await this._doUploadDatabaseToServer(safeDb, options);
         } finally {
             release();
             if (this._uploadChain === currentTask) {
@@ -512,7 +533,146 @@ class DataStore {
         }
     }
 
-    async _doUploadDatabaseToServer(fullDb) {
+    async persistOrderFast(savedOrder, auditLogs = []) {
+        if (!savedOrder || !savedOrder.id) return false;
+        if (this._persistTimer) {
+            clearTimeout(this._persistTimer);
+            this._persistTimer = null;
+        }
+        if (!this.isServerMode) return true;
+        await this._ensureReadyForWrite();
+
+        const prevChain = this._uploadChain || Promise.resolve();
+        let release;
+        const currentTask = new Promise(resolve => { release = resolve; });
+        this._uploadChain = currentTask;
+        this._activeUploadPromise = currentTask;
+
+        try {
+            try { await prevChain; } catch (e) {}
+
+            const meta = this._pendingFastOrderMetaMap ? this._pendingFastOrderMetaMap.get(savedOrder.id) : null;
+            const liveOrder = (this._cachedOrders || []).find(o => o && (savedOrder.clientTxId ? o.clientTxId === savedOrder.clientTxId : o.id === savedOrder.id));
+            const hasOtherPendingOrders =
+                this._pendingLocalOrderIds &&
+                Array.from(this._pendingLocalOrderIds).some(id => id !== savedOrder.id);
+            const hasOtherPending =
+                this._hasUnpersistedFullChanges ||
+                hasOtherPendingOrders ||
+                (this._pendingLocalStockInIds && this._pendingLocalStockInIds.size > 0) ||
+                (this._pendingLocalReturnIds && this._pendingLocalReturnIds.size > 0) ||
+                (this._pendingCancelledOrders && this._pendingCancelledOrders.size > 0);
+
+            const canFastPath =
+                this._loadedFromServer &&
+                !this._incrementalOrdersUnsupported &&
+                !hasOtherPending &&
+                !!meta &&
+                !!liveOrder &&
+                !liveOrder.isCancelled &&
+                Array.isArray(this._cachedMedicines) &&
+                this._cachedMedicines.length > 0;
+
+            if (!canFastPath) {
+                const safeDb = this.getCurrentFullDatabase();
+                return await this._doUploadDatabaseToServer(safeDb);
+            }
+
+            const cleanOrder = { ...liveOrder };
+            delete cleanOrder._isLocalPending;
+            delete cleanOrder._detachedFromCart;
+            delete cleanOrder._auditLogged;
+
+            const logsToSend = Array.isArray(auditLogs) && auditLogs.length > 0
+                ? auditLogs
+                : (Array.isArray(meta.auditLogs) ? meta.auditLogs : []);
+
+            const baseVer = this.lastDatabaseVersion || 1;
+            const payload = {
+                baseVersion: baseVer,
+                order: cleanOrder,
+                voucher: meta.voucher || null,
+                customer: meta.customer || null,
+                stockDeltas: meta.stockDeltas || [],
+                auditLogs: logsToSend
+            };
+
+            this.isSaving = true;
+            try {
+                const res = await fetch('/api/orders', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Base-Version': String(baseVer)
+                    },
+                    body: JSON.stringify(payload)
+                });
+
+                if (res.status === 404 || res.status === 405 || res.status === 501) {
+                    this._incrementalOrdersUnsupported = true;
+                    this.isSaving = false;
+                    return await this._doUploadDatabaseToServer(this.getCurrentFullDatabase());
+                }
+
+                if (res.ok) {
+                    let resData = null;
+                    try { resData = await res.json(); } catch (_) {}
+                    if (!resData || resData.fastPath !== true) {
+                        // Mock / server không trả marker fastPath -> fallback mượt sang /api/database
+                        this.isSaving = false;
+                        return await this._doUploadDatabaseToServer(this.getCurrentFullDatabase());
+                    }
+
+                    if (resData.version) this.lastDatabaseVersion = resData.version;
+                    if (resData.lastUpdated) this.lastDatabaseTimestamp = resData.lastUpdated;
+
+                    if (this._serverCounts) {
+                        this._serverCounts.orders = (this._cachedOrders || []).length;
+                        this._serverCounts.vouchers = (this._cachedVouchers || []).length;
+                        this._serverCounts.customers = (this._cachedCustomers || []).length;
+                        this._serverCounts.medicines = (this._cachedMedicines || []).length;
+                    }
+                    this._shrinkWarned = false;
+
+                    if (this._pendingLocalOrderIds) this._pendingLocalOrderIds.delete(cleanOrder.id);
+                    if (this._pendingFastOrderMetaMap) this._pendingFastOrderMetaMap.delete(cleanOrder.id);
+                    if (liveOrder._isLocalPending) delete liveOrder._isLocalPending;
+                    this._removeFromPendingQueue(cleanOrder.id, cleanOrder.clientTxId);
+                    return true;
+                } else if (res.status === 409) {
+                    let msg = 'Máy chủ từ chối ghi dữ liệu. Đang tải lại...';
+                    try {
+                        const errData = await res.json();
+                        if (errData && errData.message) msg = errData.message;
+                    } catch (_) {}
+                    if (window.App && typeof App.showToast === 'function') {
+                        App.showToast(msg, 'error');
+                    } else {
+                        alert(msg);
+                    }
+                    await this.syncWithServer();
+                    return false;
+                } else {
+                    return false;
+                }
+            } catch (e) {
+                console.error('Lỗi khi lưu đơn nhanh lên máy chủ:', e);
+                return false;
+            } finally {
+                this.isSaving = false;
+            }
+        } finally {
+            release();
+            if (this._uploadChain === currentTask) {
+                this._uploadChain = null;
+            }
+            if (this._activeUploadPromise === currentTask) {
+                this._activeUploadPromise = null;
+            }
+        }
+    }
+
+    async _doUploadDatabaseToServer(fullDb, options = {}) {
         if (!this.isServerMode) return false;
         // BẢO VỆ TUYỆT ĐỐI: Không bao giờ cho phép gửi danh mục rỗng đè lên máy chủ
         if (!fullDb || !Array.isArray(fullDb.medicines) || fullDb.medicines.length === 0) {
@@ -525,18 +685,21 @@ class DataStore {
             this.updateServerStatusBadge(false);
             return false;
         }
-        // BẢO VỆ 3: Số bản ghi giảm bất thường (localStorage bị cắt, cache rút gọn...) -> chặn
-        const shrink = this._findAbnormalShrink(fullDb);
-        if (shrink) {
-            console.error(`⛔ Chặn ghi đè: ${shrink.field} giảm bất thường ${shrink.known} → ${shrink.incoming}`);
-            if (!this._shrinkWarned) {
-                this._shrinkWarned = true;
-                if (window.App && typeof App.showToast === 'function') {
-                    App.showToast(`Đã chặn ghi đè dữ liệu (${shrink.field}: ${shrink.known} → ${shrink.incoming}). Đang tải lại từ máy chủ...`, 'error');
+        const allowForceShrink = !!(options && options.forceShrink) || !!this._forceShrinkOnNextUpload;
+        // BẢO VỆ 3: Số bản ghi giảm bất thường (localStorage bị cắt, cache rút gọn...) -> chặn (trừ khi chủ động phục hồi từ file backup)
+        if (!allowForceShrink) {
+            const shrink = this._findAbnormalShrink(fullDb);
+            if (shrink) {
+                console.error(`⛔ Chặn ghi đè: ${shrink.field} giảm bất thường ${shrink.known} → ${shrink.incoming}`);
+                if (!this._shrinkWarned) {
+                    this._shrinkWarned = true;
+                    if (window.App && typeof App.showToast === 'function') {
+                        App.showToast(`Đã chặn ghi đè dữ liệu (${shrink.field}: ${shrink.known} → ${shrink.incoming}). Đang tải lại từ máy chủ...`, 'error');
+                    }
                 }
+                this.syncWithServer();
+                return false;
             }
-            this.syncWithServer();
-            return false;
         }
         this.isSaving = true;
         try {
@@ -565,12 +728,16 @@ class DataStore {
 
             const requestBody = JSON.stringify(fullDb);
             const baseVer = this.lastDatabaseVersion || 1;
+            const reqHeaders = {
+                'Content-Type': 'application/json',
+                'X-Base-Version': String(baseVer)
+            };
+            if (allowForceShrink) {
+                reqHeaders['X-Force-Shrink'] = 'true';
+            }
             const res = await fetch('/api/database', {
                 method: 'POST',
-                headers: { 
-                    'Content-Type': 'application/json',
-                    'X-Base-Version': String(baseVer)
-                },
+                headers: reqHeaders,
                 body: requestBody
             });
             if (res.ok) {
@@ -587,6 +754,13 @@ class DataStore {
                     // Cập nhật lại mốc đếm sau khi ghi thành công
                     this._serverCounts = this._countSnapshot(fullDb);
                     this._shrinkWarned = false;
+                    this._hasUnpersistedFullChanges = false;
+                    this._forceShrinkOnNextUpload = false;
+                    if (this._pendingFastOrderMetaMap) {
+                        for (const sentId of sentOrderIds) {
+                            this._pendingFastOrderMetaMap.delete(sentId);
+                        }
+                    }
 
                     // CHỈ XÁC NHẬN CÁC GIAO DỊCH THỰC SỰ NẰM TRONG SNAPSHOT BẤT BIẾN ĐÃ GỬI (Issue 2 & Batch 9: Issue 4)
                     if (this._pendingLocalOrderIds) {
@@ -1271,8 +1445,11 @@ class DataStore {
     }
 
     // Tự động đẩy toàn bộ state lên Server khi có thay đổi (Debounce 500ms chống nghẽn CPU và I/O mạng)
-    schedulePersistToServer(delayMs = 500) {
+    schedulePersistToServer(delayMs = 500, markFullDirty = true) {
         if (!this.isServerMode) return;
+        if (markFullDirty) {
+            this._hasUnpersistedFullChanges = true;
+        }
         if (this._persistTimer) {
             clearTimeout(this._persistTimer);
         }
@@ -1297,7 +1474,7 @@ class DataStore {
     }
 
     // Lưu ngay lập tức (không chờ debounce), dùng khi thanh toán xong hóa đơn hoặc đóng tab
-    async persistImmediately() {
+    async persistImmediately(options = {}) {
         if (this._persistTimer) {
             clearTimeout(this._persistTimer);
             this._persistTimer = null;
@@ -1312,7 +1489,7 @@ class DataStore {
             if (!fullDb || !Array.isArray(fullDb.medicines) || fullDb.medicines.length === 0) {
                 return false;
             }
-            return await this.uploadDatabaseToServer(fullDb);
+            return await this.uploadDatabaseToServer(fullDb, options);
         }
         return true;
     }
@@ -1552,16 +1729,16 @@ class DataStore {
         this.emit('medicines:changed', medicines);
     }
 
-    updateStockUnits(medicineId, unitsDelta) {
+    updateStockUnits(medicineId, unitsDelta, deferPersist = false) {
         const medicines = this.getMedicines();
         const med = this.getMedicineById(medicineId);
         if (med) {
             med.stockUnits = Math.round(((med.stockUnits || 0) + unitsDelta) * 1000) / 1000;
-            try {
-                localStorage.setItem(STORAGE_KEYS.MEDICINES, JSON.stringify(medicines));
-            } catch(e) {}
-            this.schedulePersistToServer();
-            this.emit('medicines:changed', medicines);
+            if (!deferPersist) {
+                this._writeStorageBounded(STORAGE_KEYS.MEDICINES, medicines, 2000);
+                this.schedulePersistToServer();
+                this.emit('medicines:changed', medicines);
+            }
             return med;
         }
         return null;
@@ -2928,7 +3105,9 @@ class DataStore {
             order.clientTxId = 'tx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
         }
 
-        // Trừ kho thuốc
+        // Trừ kho thuốc (gom cập nhật storage và event 1 lần cho toàn bộ đơn để tối ưu hiệu năng POS)
+        const stockDeltas = [];
+        let stockChanged = false;
         if (order.items && Array.isArray(order.items)) {
             order.items.forEach(item => {
                 const med = this.getMedicineById(item.medicineId);
@@ -2939,23 +3118,33 @@ class DataStore {
                     } else if (item.unit === med.subUnit && med.subRatio > 1) {
                         unitsToDeduct = item.quantity * med.subRatio;
                     }
-                    this.updateStockUnits(item.medicineId, -unitsToDeduct);
+                    const deltaUnits = -Math.round(unitsToDeduct * 1000) / 1000;
+                    this.updateStockUnits(item.medicineId, deltaUnits, true);
+                    stockDeltas.push({ medicineId: med.id, deltaUnits });
+                    stockChanged = true;
                 }
             });
+            if (stockChanged) {
+                const allMeds = this.getMedicines();
+                this._writeStorageBounded(STORAGE_KEYS.MEDICINES, allMeds, 2000);
+                this.emit('medicines:changed', allMeds);
+            }
         }
 
         // Xử lý trừ điểm tích lũy đã dùng (1 điểm = 1.000đ)
         const ptsUsed = parseInt(order.pointsUsed) || 0;
+        let touchedCustomer = null;
         if (order.customerPhone && ptsUsed > 0) {
-            this.adjustCustomerPoints(order.customerPhone, -ptsUsed, `Dùng điểm thanh toán đơn ${order.id}`);
+            touchedCustomer = this.adjustCustomerPoints(order.customerPhone, -ptsUsed, `Dùng điểm thanh toán đơn ${order.id}`, false);
         }
 
         // Tích điểm cho khách hàng: Hóa đơn >= 100.000đ = 1 điểm, >= 200.000đ = 2 điểm...
         const pointsEarned = this.calculatePoints(order.totalAmount);
         order.pointsEarned = pointsEarned;
         if (order.customerPhone) {
-            const cust = this.addPointsToCustomer(order.customerPhone, order.customerName, pointsEarned, order.totalAmount);
+            const cust = this.addPointsToCustomer(order.customerPhone, order.customerName, pointsEarned, order.totalAmount, false);
             order.customerPointsTotal = cust ? cust.points : pointsEarned;
+            touchedCustomer = cust || touchedCustomer;
         } else {
             order.customerPointsTotal = 0;
         }
@@ -2975,18 +3164,28 @@ class DataStore {
                 refId: order.id,
                 pharmacist: order.pharmacist || 'DS. Nguyễn Thanh Dung',
                 createdAt: order.createdAt
-            });
+            }, false);
         }
 
         if (!this._pendingLocalOrderIds) this._pendingLocalOrderIds = new Set();
         this._pendingLocalOrderIds.add(order.id);
         this._addToPendingQueue({ type: 'order', id: order.id, clientTxId: order.clientTxId, data: order, voucher: voucher, createdAt: Date.now() });
+        if (!this._pendingFastOrderMetaMap) this._pendingFastOrderMetaMap = new Map();
+        this._pendingFastOrderMetaMap.set(order.id, {
+            orderId: order.id,
+            clientTxId: order.clientTxId,
+            voucher: voucher ? { ...voucher } : null,
+            stockDeltas,
+            customer: touchedCustomer ? { ...touchedCustomer } : null,
+            auditLogs: []
+        });
         delete order._isLocalPending;
         orders.unshift(order);
         this._cachedOrders = orders;
-        try { localStorage.setItem(STORAGE_KEYS.ORDERS, JSON.stringify(orders)); } catch(e){}
+        this._salesHistoryCache = null;
+        this._writeStorageBounded(STORAGE_KEYS.ORDERS, orders, 100);
 
-        this.schedulePersistToServer();
+        this.schedulePersistToServer(500, false);
         this.emit('orders:changed', orders);
         return order;
     }
@@ -3674,16 +3873,16 @@ class DataStore {
         return seeds;
     }
 
-    saveAuditLog(logs) {
+    saveAuditLog(logs, shouldSchedule = true) {
         this._cachedAuditLog = logs;
-        try {
-            localStorage.setItem(STORAGE_KEYS.AUDIT_LOG, JSON.stringify(logs));
-        } catch(e){}
-        this.schedulePersistToServer();
+        this._writeStorageBounded(STORAGE_KEYS.AUDIT_LOG, logs, 100);
+        if (shouldSchedule) {
+            this.schedulePersistToServer();
+        }
         this.emit('audit_log:changed', logs);
     }
 
-    logAction(feature, details, staff, actionType = 'action') {
+    logAction(feature, details, staff, actionType = 'action', options = {}) {
         const logs = this.getAuditLog();
         const currentStaff = staff || (window.AuthModule ? AuthModule.getCurrentUser()?.fullName : null) || 'ADMIN';
         const newEntry = {
@@ -3696,7 +3895,7 @@ class DataStore {
         };
         logs.unshift(newEntry);
         if (logs.length > 500) logs.pop();
-        this.saveAuditLog(logs);
+        this.saveAuditLog(logs, !(options && options.skipPersist));
         return newEntry;
     }
 
@@ -3964,10 +4163,12 @@ class DataStore {
         }
     }
 
-    saveCustomers(customers) {
+    saveCustomers(customers, shouldSchedule = true) {
         this._cachedCustomers = customers;
-        try { localStorage.setItem(STORAGE_KEYS.CUSTOMERS, JSON.stringify(customers)); } catch(e){}
-        this.schedulePersistToServer();
+        this._writeStorageBounded(STORAGE_KEYS.CUSTOMERS, customers, 500);
+        if (shouldSchedule) {
+            this.schedulePersistToServer();
+        }
         this.emit('customers:changed', customers);
     }
 
@@ -3979,7 +4180,7 @@ class DataStore {
         return customers.find(c => this.normalizePhone(c.phone) === norm) || null;
     }
 
-    addPointsToCustomer(phone, name, pointsEarned, orderAmount) {
+    addPointsToCustomer(phone, name, pointsEarned, orderAmount, shouldSchedule = true) {
         if (!phone) return null;
         const customers = this.getCustomers();
         const norm = this.normalizePhone(phone);
@@ -4009,7 +4210,7 @@ class DataStore {
             customers.push(cust);
         }
 
-        this.saveCustomers(customers);
+        this.saveCustomers(customers, shouldSchedule);
         return cust;
     }
 
@@ -4032,14 +4233,14 @@ class DataStore {
         }
     }
 
-    adjustCustomerPoints(phone, deltaPoints, reason = '') {
+    adjustCustomerPoints(phone, deltaPoints, reason = '', shouldSchedule = true) {
         const customers = this.getCustomers();
         const norm = this.normalizePhone(phone);
         const cust = customers.find(c => this.normalizePhone(c.phone) === norm);
         if (!cust) return null;
 
         cust.points = Math.max(0, (cust.points || 0) + deltaPoints);
-        this.saveCustomers(customers);
+        this.saveCustomers(customers, shouldSchedule);
         return cust;
     }
 
@@ -4177,15 +4378,17 @@ class DataStore {
             stockInOrders: this.getStockInOrders(),
             customers: this.getCustomers(),
             settingsHistory: this.getSettingsHistory(),
-            vouchers: this.getVouchers()
+            vouchers: this.getVouchers(),
+            purchaseReturns: this.getPurchaseReturns(),
+            auditLog: this.getAuditLog()
         };
         return JSON.stringify(backupData, null, 2);
     }
 
-    importBackupJSON(jsonStr) {
+    importBackupJSON(jsonStr, options = {}) {
         try {
             const data = JSON.parse(jsonStr);
-            if (!data.medicines || !data.orders) {
+            if (!data || !Array.isArray(data.medicines) || !Array.isArray(data.orders)) {
                 throw new Error('Định dạng file sao lưu không hợp lệ.');
             }
             const safeWriteKey = (key, value, fallbackSlice = 0) => {
@@ -4201,48 +4404,57 @@ class DataStore {
                 }
             };
 
+            // Dọn sạch hàng đợi chờ & cache cũ để không trộn dữ liệu trước đó vào bản phục hồi
+            try { localStorage.removeItem(STORAGE_KEYS.PENDING_QUEUE); } catch (_) {}
+            if (this._pendingLocalOrderIds) this._pendingLocalOrderIds.clear();
+            if (this._pendingLocalStockInIds) this._pendingLocalStockInIds.clear();
+            if (this._pendingLocalReturnIds) this._pendingLocalReturnIds.clear();
+            if (this._pendingCancelledOrders) this._pendingCancelledOrders.clear();
+            if (this._pendingFastOrderMetaMap) this._pendingFastOrderMetaMap.clear();
             this._stockInHistoryCache = null;
             this._salesHistoryCache = null;
 
             if (data.settings) safeWriteKey(STORAGE_KEYS.SETTINGS, data.settings);
-            if (Array.isArray(data.medicines)) {
-                this._cachedMedicines = data.medicines;
-                this._rebuildMedicineMap();
-                safeWriteKey(STORAGE_KEYS.MEDICINES, data.medicines, 2000);
-            }
-            if (Array.isArray(data.suppliers)) {
-                this._cachedSuppliers = data.suppliers;
-                safeWriteKey(STORAGE_KEYS.SUPPLIERS, data.suppliers);
-            }
-            if (Array.isArray(data.orders)) {
-                this._cachedOrders = data.orders;
-                safeWriteKey(STORAGE_KEYS.ORDERS, data.orders, 100);
-            }
-            if (Array.isArray(data.stockInOrders)) {
-                this._cachedStockIns = data.stockInOrders;
-                safeWriteKey(STORAGE_KEYS.STOCK_IN, data.stockInOrders, 100);
-            }
-            if (Array.isArray(data.customers)) {
-                this._cachedCustomers = data.customers;
-                safeWriteKey(STORAGE_KEYS.CUSTOMERS, data.customers, 500);
-            }
-            if (Array.isArray(data.settingsHistory)) {
-                safeWriteKey(STORAGE_KEYS.SETTINGS_HISTORY, data.settingsHistory, 100);
-            }
-            if (Array.isArray(data.vouchers)) {
-                this._cachedVouchers = data.vouchers;
-                safeWriteKey(STORAGE_KEYS.VOUCHERS, data.vouchers, 100);
-            }
-            if (Array.isArray(data.purchaseReturns)) {
-                this._cachedReturns = data.purchaseReturns;
-                safeWriteKey(STORAGE_KEYS.PURCHASE_RETURNS, data.purchaseReturns, 100);
-            }
-            if (Array.isArray(data.auditLog)) {
-                this._cachedAuditLog = data.auditLog;
-                safeWriteKey(STORAGE_KEYS.AUDIT_LOG, data.auditLog, 100);
-            }
 
-            this.schedulePersistToServer();
+            this._cachedMedicines = data.medicines;
+            this._rebuildMedicineMap();
+            safeWriteKey(STORAGE_KEYS.MEDICINES, data.medicines, 2000);
+
+            const suppliers = Array.isArray(data.suppliers) ? data.suppliers : [];
+            this._cachedSuppliers = suppliers;
+            safeWriteKey(STORAGE_KEYS.SUPPLIERS, suppliers);
+
+            this._cachedOrders = data.orders;
+            safeWriteKey(STORAGE_KEYS.ORDERS, data.orders, 100);
+
+            const stockInOrders = Array.isArray(data.stockInOrders) ? data.stockInOrders : [];
+            this._cachedStockIns = stockInOrders;
+            safeWriteKey(STORAGE_KEYS.STOCK_IN, stockInOrders, 100);
+
+            const customers = Array.isArray(data.customers) ? data.customers : [];
+            this._cachedCustomers = customers;
+            safeWriteKey(STORAGE_KEYS.CUSTOMERS, customers, 500);
+
+            const settingsHistory = Array.isArray(data.settingsHistory) ? data.settingsHistory : [];
+            safeWriteKey(STORAGE_KEYS.SETTINGS_HISTORY, settingsHistory, 100);
+
+            const vouchers = Array.isArray(data.vouchers) ? data.vouchers : [];
+            this._cachedVouchers = vouchers;
+            safeWriteKey(STORAGE_KEYS.VOUCHERS, vouchers, 100);
+
+            const purchaseReturns = Array.isArray(data.purchaseReturns) ? data.purchaseReturns : [];
+            this._cachedReturns = purchaseReturns;
+            safeWriteKey(STORAGE_KEYS.PURCHASE_RETURNS, purchaseReturns, 100);
+
+            const auditLog = Array.isArray(data.auditLog) ? data.auditLog : [];
+            this._cachedAuditLog = auditLog;
+            safeWriteKey(STORAGE_KEYS.AUDIT_LOG, auditLog, 100);
+
+            this._forceShrinkOnNextUpload = true;
+            this._hasUnpersistedFullChanges = true;
+            if (!(options && options.skipSchedule)) {
+                this.schedulePersistToServer();
+            }
             this.emit('all:changed');
             return { success: true };
         } catch(e) {
@@ -4315,7 +4527,7 @@ class DataStore {
         voucher.amount = Math.abs(Number(voucher.amount) || 0);
         vouchers.unshift(voucher);
         this._cachedVouchers = vouchers;
-        try { localStorage.setItem(STORAGE_KEYS.VOUCHERS, JSON.stringify(vouchers)); } catch(e){}
+        this._writeStorageBounded(STORAGE_KEYS.VOUCHERS, vouchers, 100);
         if (shouldSchedule) {
             this.schedulePersistToServer();
         }

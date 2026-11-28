@@ -110,6 +110,13 @@ namespace MedicaPharmacy
         private static string _dbLastUpdated = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
         private static bool _recoveryBlocked = false;
 
+        // --- Cache nội dung file & cache thuốc để tối ưu I/O và endpoint /api/orders ---
+        private readonly Dictionary<string, string> _fileContentCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> _fileMtimeCache = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _recentOrderTxIds = new HashSet<string>(StringComparer.Ordinal);
+        private ArrayList _cachedMedicinesArr = null;
+        private DateTime _cachedMedicinesMtime = DateTime.MinValue;
+
         public MedicaTrayApplicationContext(string[] args = null)
         {
             if (args != null)
@@ -572,6 +579,8 @@ namespace MedicaPharmacy
 
                         int contentLength = 0;
                         bool clientSupportsGzip = false;
+                        bool requestIsGzip = false;
+                        long headerBaseVersion = -1;
                         foreach (string line in lines)
                         {
                             if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
@@ -584,6 +593,17 @@ namespace MedicaPharmacy
                                 {
                                     clientSupportsGzip = true;
                                 }
+                            }
+                            else if (line.StartsWith("Content-Encoding:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (line.IndexOf("gzip", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    requestIsGzip = true;
+                                }
+                            }
+                            else if (line.StartsWith("X-Base-Version:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                long.TryParse(line.Substring("X-Base-Version:".Length).Trim(), out headerBaseVersion);
                             }
                         }
 
@@ -615,7 +635,32 @@ namespace MedicaPharmacy
                                 return;
                             }
 
-                            body = Encoding.UTF8.GetString(ms.ToArray());
+                            byte[] rawBodyBytes = ms.ToArray();
+                            if (requestIsGzip && rawBodyBytes.Length > 0)
+                            {
+                                try
+                                {
+                                    using (var compressedStream = new MemoryStream(rawBodyBytes))
+                                    using (var gzipStream = new System.IO.Compression.GZipStream(compressedStream, System.IO.Compression.CompressionMode.Decompress))
+                                    using (var decompressedStream = new MemoryStream())
+                                    {
+                                        byte[] gbuf = new byte[65536];
+                                        int gread;
+                                        while ((gread = gzipStream.Read(gbuf, 0, gbuf.Length)) > 0)
+                                        {
+                                            decompressedStream.Write(gbuf, 0, gread);
+                                        }
+                                        rawBodyBytes = decompressedStream.ToArray();
+                                    }
+                                }
+                                catch
+                                {
+                                    SendResponse(stream, 400, "application/json; charset=utf-8",
+                                        Encoding.UTF8.GetBytes("{\"success\":false,\"message\":\"Lỗi giải nén dữ liệu gzip\"}"));
+                                    return;
+                                }
+                            }
+                            body = Encoding.UTF8.GetString(rawBodyBytes);
                         }
 
                         if (method == "OPTIONS")
@@ -667,6 +712,32 @@ namespace MedicaPharmacy
                         if (rawUrl.Equals("/api/license/activate", StringComparison.OrdinalIgnoreCase) && method == "POST")
                         {
                             SendResponse(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"success\":true,\"message\":\"Bản quyền đã được kích hoạt vĩnh viễn!\"}"));
+                            return;
+                        }
+
+                        // API ghi nhanh 1 đơn hàng tăng dần (tránh gửi & parse lại toàn bộ DB ~19MB)
+                        if (rawUrl.Equals("/api/orders", StringComparison.OrdinalIgnoreCase) && method == "POST")
+                        {
+                            bool forceVersion = rawHeader.IndexOf("X-Force-Version: true", StringComparison.OrdinalIgnoreCase) >= 0;
+                            string blockError;
+                            long newVersion;
+                            string newLastUpdated;
+                            bool deduplicated;
+                            bool saved = SaveIncrementalOrder(body, headerBaseVersion, forceVersion, out blockError, out newVersion, out newLastUpdated, out deduplicated);
+                            if (saved)
+                            {
+                                string ok = string.Format("{{\"success\":true,\"fastPath\":true,\"deduplicated\":{0},\"version\":{1},\"lastUpdated\":\"{2}\",\"message\":\"Lưu đơn hàng nhanh thành công\"}}", deduplicated ? "true" : "false", newVersion, newLastUpdated);
+                                SendResponse(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(ok));
+                            }
+                            else if (!string.IsNullOrEmpty(blockError))
+                            {
+                                int statusCode = (blockError.Contains("version_conflict") || blockError.Contains("missing_version") || blockError.Contains("recovery_in_progress")) ? 409 : 500;
+                                SendResponse(stream, statusCode, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(blockError));
+                            }
+                            else
+                            {
+                                SendResponse(stream, 400, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"success\":false,\"message\":\"Dữ liệu đơn hàng không hợp lệ\"}"));
+                            }
                             return;
                         }
 
@@ -966,6 +1037,9 @@ namespace MedicaPharmacy
                 string journalPath = Path.Combine(_dataDir, ".tx_journal");
                 string[] txbakFiles = Directory.GetFiles(_dataDir, "*.txbak");
                 string[] tmpFiles = Directory.GetFiles(_dataDir, "*.tmp");
+                _fileContentCache.Clear();
+                _fileMtimeCache.Clear();
+                _cachedMedicinesArr = null;
 
                 if (File.Exists(journalPath))
                 {
@@ -1373,45 +1447,10 @@ namespace MedicaPharmacy
 
             lock (_dbLock)
             {
-                if (_recoveryBlocked)
-                {
-                    RecoverInterruptedTransactions();
-                    if (_recoveryBlocked)
-                    {
-                        blockError = "{\"success\":false,\"error\":\"recovery_in_progress\",\"message\":\"Hệ thống chưa hoàn tất khôi phục giao dịch dở dang sau sự cố. Tạm thời khóa ghi để bảo vệ dữ liệu.\"}";
-                        AppendLimitedErrorLog("save_err.txt", "Chặn ghi: Phục hồi chưa hoàn tất, _recoveryBlocked = true");
-                        return false;
-                    }
-                }
-
                 // Kiểm tra phiên bản (Optimistic Concurrency Control) trong cùng khóa _dbLock
-                if (!forceVersion && _dbVersion > 0)
+                if (!ValidateVersionAndRecoveryLocked(dict, -1, forceVersion, out blockError))
                 {
-                    long clientVersion = -1;
-                    if (dict.ContainsKey("baseVersion") && dict["baseVersion"] != null)
-                    {
-                        try { clientVersion = Convert.ToInt64(dict["baseVersion"]); } catch { }
-                    }
-                    else if (dict.ContainsKey("version") && dict["version"] != null)
-                    {
-                        try { clientVersion = Convert.ToInt64(dict["version"]); } catch { }
-                    }
-
-                    if (clientVersion <= 0)
-                    {
-                        blockError = "{\"success\":false,\"error\":\"missing_version\",\"message\":\"Yêu cầu ghi bị từ chối do thiếu phiên bản dữ liệu cơ sở (baseVersion). Hãy làm mới trang.\"}";
-                        AppendLimitedErrorLog("save_err.txt", "Chặn ghi đè: Thiếu phiên bản cơ sở (missing_version)");
-                        return false;
-                    }
-
-                    if (clientVersion != _dbVersion)
-                    {
-                        blockError = string.Format(
-                            "{{\"success\":false,\"error\":\"version_conflict\",\"serverVersion\":{0},\"clientVersion\":{1},\"message\":\"Dữ liệu trên máy chủ đã được cập nhật bởi phiên khác (V{0} so với V{1}). Vui lòng tải lại dữ liệu mới.\"}}",
-                            _dbVersion, clientVersion);
-                        AppendLimitedErrorLog("save_err.txt", string.Format("Chặn ghi đè: Xung đột phiên bản V{0} (server) != V{1} (client)", _dbVersion, clientVersion));
-                        return false;
-                    }
+                    return false;
                 }
 
                 if (!forceShrink)
@@ -1435,11 +1474,363 @@ namespace MedicaPharmacy
                     _dbLastUpdated = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
                     _dbCache = null;
                     _dbCacheBytes = null;
+                    _cachedMedicinesArr = null;
                     newVersion = _dbVersion;
                     newLastUpdated = _dbLastUpdated;
                     UpdateKnownCountsFromDict(dict);
                 }
                 return ok;
+            }
+        }
+
+        private bool ValidateVersionAndRecoveryLocked(Dictionary<string, object> dict, long headerBaseVersion, bool forceVersion, out string blockError)
+        {
+            blockError = null;
+            if (_recoveryBlocked)
+            {
+                RecoverInterruptedTransactions();
+                if (_recoveryBlocked)
+                {
+                    blockError = "{\"success\":false,\"error\":\"recovery_in_progress\",\"message\":\"Hệ thống chưa hoàn tất khôi phục giao dịch dở dang sau sự cố. Tạm thời khóa ghi để bảo vệ dữ liệu.\"}";
+                    AppendLimitedErrorLog("save_err.txt", "Chặn ghi: Phục hồi chưa hoàn tất, _recoveryBlocked = true");
+                    return false;
+                }
+            }
+
+            if (!forceVersion && _dbVersion > 0)
+            {
+                long clientVersion = headerBaseVersion > 0 ? headerBaseVersion : -1;
+                if (clientVersion <= 0 && dict != null)
+                {
+                    if (dict.ContainsKey("baseVersion") && dict["baseVersion"] != null)
+                    {
+                        try { clientVersion = Convert.ToInt64(dict["baseVersion"]); } catch { }
+                    }
+                    else if (dict.ContainsKey("version") && dict["version"] != null)
+                    {
+                        try { clientVersion = Convert.ToInt64(dict["version"]); } catch { }
+                    }
+                }
+
+                if (clientVersion <= 0)
+                {
+                    blockError = "{\"success\":false,\"error\":\"missing_version\",\"message\":\"Yêu cầu ghi bị từ chối do thiếu phiên bản dữ liệu cơ sở (baseVersion). Hãy làm mới trang.\"}";
+                    AppendLimitedErrorLog("save_err.txt", "Chặn ghi đè: Thiếu phiên bản cơ sở (missing_version)");
+                    return false;
+                }
+
+                if (clientVersion != _dbVersion)
+                {
+                    blockError = string.Format(
+                        "{{\"success\":false,\"error\":\"version_conflict\",\"serverVersion\":{0},\"clientVersion\":{1},\"message\":\"Dữ liệu trên máy chủ đã được cập nhật bởi phiên khác (V{0} so với V{1}). Vui lòng tải lại dữ liệu mới.\"}}",
+                        _dbVersion, clientVersion);
+                    AppendLimitedErrorLog("save_err.txt", string.Format("Chặn ghi đè: Xung đột phiên bản V{0} (server) != V{1} (client)", _dbVersion, clientVersion));
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private string PrependJsonItemToArrayFile(string filePath, Dictionary<string, object> item, JavaScriptSerializer serializer, string dedupKeyField = null, string dedupKeyVal = null)
+        {
+            string singleJson = serializer.Serialize(item);
+            if (!File.Exists(filePath))
+            {
+                return "[" + singleJson + "]";
+            }
+
+            string raw = ReadRawJsonFile(filePath, "[]").Trim();
+            if (!string.IsNullOrEmpty(dedupKeyField) && !string.IsNullOrEmpty(dedupKeyVal))
+            {
+                string marker = string.Format("\"{0}\":\"{1}\"", dedupKeyField, dedupKeyVal.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                if (raw.IndexOf(marker, StringComparison.Ordinal) >= 0)
+                {
+                    return null; // Đã tồn tại
+                }
+            }
+
+            if (raw.StartsWith("[") && raw.EndsWith("]"))
+            {
+                string inner = raw.Substring(1, raw.Length - 2).Trim();
+                if (string.IsNullOrEmpty(inner))
+                {
+                    return "[" + singleJson + "]";
+                }
+                return "[" + singleJson + "," + inner + "]";
+            }
+
+            // Fallback an toàn nếu file không có dạng mảng chuẩn
+            ArrayList arr = null;
+            try { arr = serializer.Deserialize<ArrayList>(raw); } catch { }
+            if (arr == null) arr = new ArrayList();
+            arr.Insert(0, item);
+            return serializer.Serialize(arr);
+        }
+
+        private static string NormalizePhoneVN(object phoneObj)
+        {
+            if (phoneObj == null) return "";
+            string p = phoneObj.ToString().Trim();
+            var sb = new StringBuilder();
+            foreach (char c in p)
+            {
+                if (char.IsDigit(c) || c == '+') sb.Append(c);
+            }
+            p = sb.ToString();
+            if (p.StartsWith("+84")) p = "0" + p.Substring(3);
+            else if (p.StartsWith("84") && p.Length >= 11) p = "0" + p.Substring(2);
+            return p;
+        }
+
+        private bool SaveIncrementalOrder(string body, long headerBaseVersion, bool forceVersion, out string blockError, out long newVersion, out string newLastUpdated, out bool deduplicated)
+        {
+            blockError = null;
+            newVersion = 0;
+            newLastUpdated = null;
+            deduplicated = false;
+            if (string.IsNullOrEmpty(body) || !body.Trim().StartsWith("{")) return false;
+
+            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            Dictionary<string, object> dict = null;
+            try { dict = serializer.Deserialize<Dictionary<string, object>>(body); }
+            catch { }
+            if (dict == null) return false;
+
+            var order = dict.ContainsKey("order") ? (dict["order"] as Dictionary<string, object>) : null;
+            if (order == null || !order.ContainsKey("id") || order["id"] == null) return false;
+            string orderId = order["id"].ToString();
+            string clientTxId = (order.ContainsKey("clientTxId") && order["clientTxId"] != null) ? order["clientTxId"].ToString() : null;
+
+            lock (_dbLock)
+            {
+                try
+                {
+                    if (!ValidateVersionAndRecoveryLocked(dict, headerBaseVersion, forceVersion, out blockError))
+                    {
+                        // Trường hợp retry sau khi server đã commit xong ở lần trước -> trả idempotent 200 nếu trùng clientTxId
+                        if (!string.IsNullOrEmpty(clientTxId) && _recentOrderTxIds.Contains(clientTxId) && !_recoveryBlocked)
+                        {
+                            blockError = null;
+                            deduplicated = true;
+                            newVersion = _dbVersion;
+                            newLastUpdated = _dbLastUpdated;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    string curYear = DateTime.Now.Year.ToString();
+                    string orderYear = ExtractYear(order.ContainsKey("createdAt") ? order["createdAt"] : null, curYear);
+                    string ordersPath = Path.Combine(_dataDir, string.Format("orders_{0}.json", orderYear));
+
+                    if (!string.IsNullOrEmpty(clientTxId) && _recentOrderTxIds.Contains(clientTxId))
+                    {
+                        deduplicated = true;
+                        newVersion = _dbVersion;
+                        newLastUpdated = _dbLastUpdated;
+                        return true;
+                    }
+
+                    var filesToWrite = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                    // 1. Nối đơn mới vào đầu orders_<year>.json (O(1) chuỗi, không parse 16.000+ đơn cũ)
+                    string newOrdersJson = PrependJsonItemToArrayFile(ordersPath, order, serializer, !string.IsNullOrEmpty(clientTxId) ? "clientTxId" : null, clientTxId);
+                    if (newOrdersJson == null)
+                    {
+                        if (!string.IsNullOrEmpty(clientTxId)) _recentOrderTxIds.Add(clientTxId);
+                        deduplicated = true;
+                        newVersion = _dbVersion;
+                        newLastUpdated = _dbLastUpdated;
+                        return true;
+                    }
+                    filesToWrite[ordersPath] = newOrdersJson;
+
+                    // 2. Phiếu thu tương ứng trong vouchers_<year>.json (nếu có)
+                    bool voucherAdded = false;
+                    var voucher = dict.ContainsKey("voucher") ? (dict["voucher"] as Dictionary<string, object>) : null;
+                    if (voucher != null && voucher.ContainsKey("id"))
+                    {
+                        string vYear = ExtractYear(voucher.ContainsKey("createdAt") ? voucher["createdAt"] : order["createdAt"], curYear);
+                        string vouchersPath = Path.Combine(_dataDir, string.Format("vouchers_{0}.json", vYear));
+                        string newVouchersJson = PrependJsonItemToArrayFile(vouchersPath, voucher, serializer, "id", voucher["id"].ToString());
+                        if (newVouchersJson != null)
+                        {
+                            filesToWrite[vouchersPath] = newVouchersJson;
+                            voucherAdded = true;
+                        }
+                    }
+
+                    // 3. Cập nhật tồn kho trong medicines.json (chỉ clone phần tử bị sửa, không làm bẩn cache trước khi commit thành công)
+                    var stockDeltas = dict.ContainsKey("stockDeltas") ? (dict["stockDeltas"] as ArrayList) : null;
+                    ArrayList updatedMedList = null;
+                    string medPath = Path.Combine(_dataDir, "medicines.json");
+                    if (stockDeltas != null && stockDeltas.Count > 0 && File.Exists(medPath))
+                    {
+                        DateTime medMtime = File.GetLastWriteTimeUtc(medPath);
+                        if (_cachedMedicinesArr == null || medMtime != _cachedMedicinesMtime)
+                        {
+                            _cachedMedicinesArr = serializer.Deserialize<ArrayList>(File.ReadAllText(medPath, Encoding.UTF8));
+                            _cachedMedicinesMtime = medMtime;
+                        }
+                        if (_cachedMedicinesArr != null)
+                        {
+                            var deltaByMed = new Dictionary<string, double>(StringComparer.Ordinal);
+                            foreach (var rawDelta in stockDeltas)
+                            {
+                                var dObj = rawDelta as Dictionary<string, object>;
+                                if (dObj == null || !dObj.ContainsKey("medicineId") || dObj["medicineId"] == null) continue;
+                                string mid = dObj["medicineId"].ToString();
+                                double deltaVal = 0;
+                                if (dObj.ContainsKey("deltaUnits") && dObj["deltaUnits"] != null)
+                                {
+                                    double.TryParse(Convert.ToString(dObj["deltaUnits"], System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out deltaVal);
+                                }
+                                deltaByMed[mid] = (deltaByMed.ContainsKey(mid) ? deltaByMed[mid] : 0) + deltaVal;
+                            }
+
+                            if (deltaByMed.Count > 0)
+                            {
+                                var clonedList = new ArrayList(_cachedMedicinesArr.Count);
+                                for (int i = 0; i < _cachedMedicinesArr.Count; i++)
+                                {
+                                    var m = _cachedMedicinesArr[i] as Dictionary<string, object>;
+                                    if (m != null && m.ContainsKey("id") && m["id"] != null && deltaByMed.ContainsKey(m["id"].ToString()))
+                                    {
+                                        string idStr = m["id"].ToString();
+                                        var copyMed = new Dictionary<string, object>(m);
+                                        double curStock = 0;
+                                        if (copyMed.ContainsKey("stockUnits") && copyMed["stockUnits"] != null)
+                                        {
+                                            double.TryParse(Convert.ToString(copyMed["stockUnits"], System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out curStock);
+                                        }
+                                        copyMed["stockUnits"] = Math.Round((curStock + deltaByMed[idStr]) * 1000.0) / 1000.0;
+                                        clonedList.Add(copyMed);
+                                    }
+                                    else
+                                    {
+                                        clonedList.Add(_cachedMedicinesArr[i]);
+                                    }
+                                }
+                                updatedMedList = clonedList;
+                                filesToWrite[medPath] = serializer.Serialize(updatedMedList);
+                            }
+                        }
+                    }
+
+                    // 4. Cập nhật khách hàng (nếu có số điện thoại / thông tin khách)
+                    bool customerAdded = false;
+                    var custObj = dict.ContainsKey("customer") ? (dict["customer"] as Dictionary<string, object>) : null;
+                    if (custObj != null)
+                    {
+                        string custPath = Path.Combine(_dataDir, "customers.json");
+                        ArrayList custArr = File.Exists(custPath)
+                            ? (serializer.Deserialize<ArrayList>(ReadRawJsonFile(custPath, "[]")) ?? new ArrayList())
+                            : new ArrayList();
+
+                        string targetId = custObj.ContainsKey("id") && custObj["id"] != null ? custObj["id"].ToString() : "";
+                        string targetPhoneNorm = NormalizePhoneVN(custObj.ContainsKey("phone") ? custObj["phone"] : null);
+                        int foundIdx = -1;
+                        if (!string.IsNullOrEmpty(targetId) && targetId != "Cá nhân")
+                        {
+                            for (int i = 0; i < custArr.Count; i++)
+                            {
+                                var c = custArr[i] as Dictionary<string, object>;
+                                if (c != null && c.ContainsKey("id") && c["id"] != null && c["id"].ToString() == targetId)
+                                {
+                                    foundIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (foundIdx == -1 && !string.IsNullOrEmpty(targetPhoneNorm))
+                        {
+                            for (int i = 0; i < custArr.Count; i++)
+                            {
+                                var c = custArr[i] as Dictionary<string, object>;
+                                if (c != null && NormalizePhoneVN(c.ContainsKey("phone") ? c["phone"] : null) == targetPhoneNorm)
+                                {
+                                    foundIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (foundIdx >= 0)
+                        {
+                            custArr[foundIdx] = custObj;
+                        }
+                        else
+                        {
+                            custArr.Add(custObj);
+                            customerAdded = true;
+                        }
+                        filesToWrite[custPath] = serializer.Serialize(custArr);
+                    }
+
+                    // 5. Ghi nhận Audit Log đi kèm (tránh gửi đúp POST /api/database sau checkout)
+                    var auditLogs = dict.ContainsKey("auditLogs") ? (dict["auditLogs"] as ArrayList) : null;
+                    if (auditLogs != null && auditLogs.Count > 0)
+                    {
+                        string auditPath = Path.Combine(_dataDir, "audit_log.json");
+                        ArrayList curLogs = File.Exists(auditPath)
+                            ? (serializer.Deserialize<ArrayList>(ReadRawJsonFile(auditPath, "[]")) ?? new ArrayList())
+                            : new ArrayList();
+                        var existingAuditIds = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var l in curLogs)
+                        {
+                            var ld = l as Dictionary<string, object>;
+                            if (ld != null && ld.ContainsKey("id") && ld["id"] != null) existingAuditIds.Add(ld["id"].ToString());
+                        }
+                        for (int i = auditLogs.Count - 1; i >= 0; i--)
+                        {
+                            var newLog = auditLogs[i] as Dictionary<string, object>;
+                            if (newLog == null) continue;
+                            string lid = newLog.ContainsKey("id") && newLog["id"] != null ? newLog["id"].ToString() : "";
+                            if (!string.IsNullOrEmpty(lid) && existingAuditIds.Contains(lid)) continue;
+                            curLogs.Insert(0, newLog);
+                            if (!string.IsNullOrEmpty(lid)) existingAuditIds.Add(lid);
+                        }
+                        while (curLogs.Count > 500) curLogs.RemoveAt(curLogs.Count - 1);
+                        filesToWrite[auditPath] = serializer.Serialize(curLogs);
+                    }
+
+                    bool ok = CommitAllFilesTransactionally(filesToWrite);
+                    if (!ok)
+                    {
+                        _cachedMedicinesArr = null;
+                        blockError = "{\"success\":false,\"error\":\"Lỗi ghi đơn hàng nhanh trên máy chủ\"}";
+                        return false;
+                    }
+
+                    if (updatedMedList != null && File.Exists(medPath))
+                    {
+                        _cachedMedicinesArr = updatedMedList;
+                        _cachedMedicinesMtime = File.GetLastWriteTimeUtc(medPath);
+                    }
+
+                    if (!string.IsNullOrEmpty(clientTxId)) _recentOrderTxIds.Add(clientTxId);
+                    EnsureKnownCounts();
+                    _dbVersion++;
+                    _dbLastUpdated = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                    _dbCache = null;
+                    _dbCacheBytes = null;
+                    _knownOrders++;
+                    if (voucherAdded) _knownVouchers++;
+                    if (customerAdded) _knownCustomers++;
+                    PersistKnownCounts();
+
+                    newVersion = _dbVersion;
+                    newLastUpdated = _dbLastUpdated;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _cachedMedicinesArr = null;
+                    _fileContentCache.Clear();
+                    _fileMtimeCache.Clear();
+                    AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi SaveIncrementalOrder: {0}\r\nStack: {1}", ex.Message, ex.StackTrace));
+                    blockError = "{\"success\":false,\"error\":\"Lỗi xử lý lưu đơn hàng trên máy chủ\"}";
+                    return false;
+                }
             }
         }
 
@@ -1688,6 +2079,27 @@ namespace MedicaPharmacy
         {
             if (filesToWrite == null || filesToWrite.Count == 0) return true;
 
+            // Chỉ ghi các file thực sự có nội dung thay đổi so với lần ghi gần nhất còn khớp timestamp trên đĩa
+            var dirtyFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in filesToWrite)
+            {
+                string path = kvp.Key;
+                string newVal = kvp.Value;
+                string cachedVal;
+                DateTime cachedMtime;
+                if (File.Exists(path) &&
+                    !File.Exists(path + ".txbak") &&
+                    _fileContentCache.TryGetValue(path, out cachedVal) &&
+                    _fileMtimeCache.TryGetValue(path, out cachedMtime) &&
+                    string.Equals(cachedVal, newVal, StringComparison.Ordinal) &&
+                    File.GetLastWriteTimeUtc(path) == cachedMtime)
+                {
+                    continue;
+                }
+                dirtyFiles[path] = newVal;
+            }
+            if (dirtyFiles.Count == 0) return true;
+
             var stagedTmpFiles = new List<string>();
             var backupsCreated = new Dictionary<string, string>(); // livePath -> rollbackPath
             var preExistingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1697,7 +2109,7 @@ namespace MedicaPharmacy
             try
             {
                 // Phase 1: Ghi toàn bộ nội dung ra file tạm .tmp và kiểm tra tính toàn vẹn
-                foreach (var kvp in filesToWrite)
+                foreach (var kvp in dirtyFiles)
                 {
                     string targetPath = kvp.Key;
                     string content = kvp.Value;
@@ -1713,7 +2125,7 @@ namespace MedicaPharmacy
                 }
 
                 // Phase 2: Xác định file nào đã tồn tại, file nào là mới, và tạo bản sao rollback .txbak cho các file đã tồn tại
-                foreach (var kvp in filesToWrite)
+                foreach (var kvp in dirtyFiles)
                 {
                     string targetPath = kvp.Key;
                     if (File.Exists(targetPath))
@@ -1730,14 +2142,14 @@ namespace MedicaPharmacy
                 {
                     { "status", "in_progress" },
                     { "time", DateTime.UtcNow.ToString("o") },
-                    { "targets", new List<string>(filesToWrite.Keys) },
+                    { "targets", new List<string>(dirtyFiles.Keys) },
                     { "preExisting", new List<string>(preExistingFiles) }
                 };
                 string journalJson = new JavaScriptSerializer().Serialize(journalObj);
                 File.WriteAllText(journalPath, journalJson, Encoding.UTF8);
 
                 // Phase 3: Commit tất cả file tạm sang file sống
-                foreach (var kvp in filesToWrite)
+                foreach (var kvp in dirtyFiles)
                 {
                     string targetPath = kvp.Key;
                     string tmpPath = targetPath + ".tmp";
@@ -1788,9 +2200,11 @@ namespace MedicaPharmacy
 
                 // Phase 4: CHỈ CẬP NHẬT .bak KHI TOÀN BỘ GIAO DỊCH ĐÃ HOÀN TẤT THÀNH CÔNG!
                 // Đồng thời dọn dẹp các file tạm .tmp và .txbak
-                foreach (var kvp in filesToWrite)
+                foreach (var kvp in dirtyFiles)
                 {
                     string targetPath = kvp.Key;
+                    _fileContentCache[targetPath] = kvp.Value;
+                    try { _fileMtimeCache[targetPath] = File.GetLastWriteTimeUtc(targetPath); } catch { }
                     string bakPath = targetPath + ".bak";
                     try { File.Copy(targetPath, bakPath, true); } catch { }
                 }
@@ -1828,6 +2242,9 @@ namespace MedicaPharmacy
             }
             catch (Exception ex)
             {
+                _fileContentCache.Clear();
+                _fileMtimeCache.Clear();
+                _cachedMedicinesArr = null;
                 AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi CommitAllFilesTransactionally, bắt đầu rollback: {0}", ex.Message));
 
                 // 1. Khôi phục lại các file sống từ bản sao rollback .txbak

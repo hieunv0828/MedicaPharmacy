@@ -1583,6 +1583,235 @@ function getReleaseFullSuites() {
                             assert.ok(postIdx < reloadIdx, `App.importBackup() gọi reload (idx=${reloadIdx}) TRƯỚC KHI POST /api/database (idx=${postIdx})!`);
                             assert.ok(sb.getServerState().orders.some(o => o.id === 'HD_RESTORED'), 'Server state phải đã nhận được dữ liệu khôi phục');
                         }
+                    },
+                    {
+                        id: 'RT-46A',
+                        name: 'POSModule.checkout() dùng fast-path POST /api/orders 1 lần (gồm cả auditLogs, không gửi đúp /api/database)',
+                        fn: async () => {
+                            const med = makeBaseMed({ id: 'SP_FAST_01', stockUnits: 50, priceBox: 120000, priceBase: 12000 });
+                            const cust = { id: 'KH_FAST_01', name: 'Khách Fast', phone: '0909888777', points: 10, totalSpent: 0, ordersCount: 0 };
+                            let fastCalls = 0;
+                            let fullCalls = 0;
+                            let lastFastPayload = null;
+
+                            const sb = bootSandbox({
+                                serverMode: true,
+                                initialServerDb: makeServerDb({ medicines: [med], customers: [cust], version: 55 }),
+                                fetchHandler: async (url, init, srv) => {
+                                    if (url === '/api/orders' && init.method === 'POST') {
+                                        fastCalls++;
+                                        lastFastPayload = JSON.parse(init.body);
+                                        srv.version = (srv.version || 55) + 1;
+                                        return {
+                                            ok: true,
+                                            status: 200,
+                                            async json() {
+                                                return { success: true, fastPath: true, version: srv.version, lastUpdated: new Date().toISOString() };
+                                            }
+                                        };
+                                    }
+                                    if (url === '/api/database' && init.method === 'POST') {
+                                        fullCalls++;
+                                        srv.version = (srv.version || 55) + 1;
+                                        return { ok: true, status: 200, async json() { return { ok: true, version: srv.version }; } };
+                                    }
+                                    return { ok: true, status: 200, async json() { return JSON.parse(JSON.stringify(srv)); } };
+                                }
+                            });
+                            const { Store, POSModule, document } = sb.window;
+                            await Store.initPromise;
+
+                            document.ensureElement('pos-customer-phone', 'input').value = '0909888777';
+                            document.ensureElement('pos-customer-name', 'input').value = 'Khách Fast';
+                            POSModule.addToCart('SP_FAST_01', 'Hộp');
+                            POSModule.selectPaymentMethod('cash');
+                            await POSModule.checkout(true);
+                            await new Promise(r => setTimeout(r, 600));
+
+                            assert.strictEqual(fastCalls, 1, `Kỳ vọng gọi đúng 1 lần POST /api/orders, thực tế: ${fastCalls}`);
+                            assert.strictEqual(fullCalls, 0, `Không được gọi lại POST /api/database sau khi logAction (thực tế: ${fullCalls})`);
+                            assert.ok(lastFastPayload && lastFastPayload.order && lastFastPayload.voucher, 'Payload fast-path phải kèm order và voucher');
+                            assert.ok(Array.isArray(lastFastPayload.stockDeltas) && lastFastPayload.stockDeltas.length === 1 && lastFastPayload.stockDeltas[0].deltaUnits === -10, 'stockDeltas phải trừ đúng -10 viên');
+                            assert.ok(Array.isArray(lastFastPayload.auditLogs) && lastFastPayload.auditLogs.length === 2, 'auditLogs phải đi kèm ngay trong POST /api/orders');
+                            assert.strictEqual(Store.lastDatabaseVersion, 56, 'lastDatabaseVersion phải tăng từ 55 lên 56');
+                            assert.strictEqual(Store._getPendingQueue().length, 0, 'PENDING_QUEUE phải sạch sau khi /api/orders thành công');
+                        }
+                    },
+                    {
+                        id: 'RT-46B',
+                        name: 'Store.persistOrderFast() fallback an toàn sang POST /api/database khi server cũ trả 404 hoặc có thay đổi khác chưa lưu',
+                        fn: async () => {
+                            const med = makeBaseMed({ id: 'SP_FB_01', stockUnits: 40, priceBox: 100000 });
+                            let fastCalls = 0;
+                            let fullCalls = 0;
+
+                            const sb = bootSandbox({
+                                serverMode: true,
+                                initialServerDb: makeServerDb({ medicines: [med], version: 10 }),
+                                fetchHandler: async (url, init, srv) => {
+                                    if (url === '/api/orders' && init.method === 'POST') {
+                                        fastCalls++;
+                                        return { ok: false, status: 404, async json() { return { error: 'not_found' }; } };
+                                    }
+                                    if (url === '/api/database' && init.method === 'POST') {
+                                        fullCalls++;
+                                        const body = JSON.parse(init.body);
+                                        srv.orders = body.orders;
+                                        srv.medicines = body.medicines;
+                                        srv.version++;
+                                        return { ok: true, status: 200, async json() { return { ok: true, version: srv.version }; } };
+                                    }
+                                    return { ok: true, status: 200, async json() { return JSON.parse(JSON.stringify(srv)); } };
+                                }
+                            });
+                            const { Store, POSModule } = sb.window;
+                            await Store.initPromise;
+
+                            POSModule.addToCart('SP_FB_01', 'Hộp');
+                            await POSModule.checkout(false);
+                            await new Promise(r => setTimeout(r, 50));
+
+                            assert.strictEqual(fastCalls, 1, 'Lần đầu thử /api/orders bị 404');
+                            assert.strictEqual(fullCalls, 1, 'Phải fallback tự động sang POST /api/database');
+                            assert.strictEqual(sb.getServerState().orders.length, 1, 'Đơn hàng phải được lưu qua fallback /api/database');
+                            assert.strictEqual(Store._incrementalOrdersUnsupported, true, 'Sau 404 phải nhớ không thử lại /api/orders thừa');
+                        }
+                    },
+                    {
+                        id: 'RT-46C',
+                        name: 'Khi Đơn 1 rớt mạng nằm chờ trong _pendingLocalOrderIds, Đơn 2 tự fallback /api/database để đồng bộ cả 2 đơn',
+                        fn: async () => {
+                            const med = makeBaseMed({ id: 'SP_MULTI_PEND', stockUnits: 50, priceBox: 100000 });
+                            let orderCall = 0;
+                            let fullCalls = 0;
+                            const sb = bootSandbox({
+                                serverMode: true,
+                                initialServerDb: makeServerDb({ medicines: [med], version: 20 }),
+                                fetchHandler: async (url, init, srv) => {
+                                    if (url === '/api/orders' && init.method === 'POST') {
+                                        orderCall++;
+                                        if (orderCall === 1) throw new Error('Network down for order 1');
+                                        srv.version++;
+                                        return { ok: true, status: 200, async json() { return { success: true, fastPath: true, version: srv.version }; } };
+                                    }
+                                    if (url === '/api/database' && init.method === 'POST') {
+                                        fullCalls++;
+                                        const body = JSON.parse(init.body);
+                                        srv.orders = body.orders;
+                                        srv.medicines = body.medicines;
+                                        srv.vouchers = body.vouchers;
+                                        srv.version++;
+                                        return { ok: true, status: 200, async json() { return { ok: true, version: srv.version }; } };
+                                    }
+                                    return { ok: true, status: 200, async json() { return JSON.parse(JSON.stringify(srv)); } };
+                                }
+                            });
+                            const { Store, POSModule } = sb.window;
+                            await Store.initPromise;
+
+                            POSModule.addToCart('SP_MULTI_PEND', 'Hộp');
+                            await POSModule.checkout(false); // Đơn 1 rớt mạng
+                            await new Promise(r => setTimeout(r, 30));
+
+                            POSModule.addToCart('SP_MULTI_PEND', 'Hộp');
+                            await POSModule.checkout(false); // Đơn 2 có mạng lại -> phải thấy Đơn 1 còn chờ và fallback /api/database
+                            await new Promise(r => setTimeout(r, 30));
+
+                            assert.strictEqual(orderCall, 1, 'Đơn 2 không được chạy fast-path /api/orders bỏ lại Đơn 1');
+                            assert.strictEqual(fullCalls, 1, 'Đơn 2 phải tự động fallback POST /api/database để đẩy đủ cả 2 đơn');
+                            assert.strictEqual(sb.getServerState().orders.length, 2, 'Server phải nhận đủ cả Đơn 1 và Đơn 2');
+                        }
+                    },
+                    {
+                        id: 'RT-47A',
+                        name: 'Store.exportBackupJSON() xuất đủ toàn bộ collections (kể cả purchaseReturns và auditLog)',
+                        fn: () => {
+                            const sb = bootSandbox({ serverMode: false });
+                            const { Store } = sb.window;
+                            Store.loadInitialSampleData();
+                            Store.ready = true;
+                            Store.savePurchaseReturns([{ id: 'PTH-EXPORT-01', reason: 'Hết hạn' }]);
+                            Store.logAction('Kiểm kho', 'Test export audit log', 'ADMIN', 'create');
+
+                            const parsed = JSON.parse(Store.exportBackupJSON());
+                            assert.ok(Array.isArray(parsed.medicines) && parsed.medicines.length > 0, 'Phải có medicines');
+                            assert.ok(Array.isArray(parsed.orders), 'Phải có orders');
+                            assert.ok(Array.isArray(parsed.vouchers), 'Phải có vouchers');
+                            assert.ok(Array.isArray(parsed.stockInOrders), 'Phải có stockInOrders');
+                            assert.ok(Array.isArray(parsed.customers), 'Phải có customers');
+                            assert.ok(Array.isArray(parsed.suppliers), 'Phải có suppliers');
+                            assert.ok(Array.isArray(parsed.purchaseReturns) && parsed.purchaseReturns.some(r => r.id === 'PTH-EXPORT-01'), 'Phải xuất kèm purchaseReturns');
+                            assert.ok(Array.isArray(parsed.auditLog) && parsed.auditLog.some(l => l.details === 'Test export audit log'), 'Phải xuất kèm auditLog');
+                        }
+                    },
+                    {
+                        id: 'RT-47B',
+                        name: 'App.importBackup() cho phép phục hồi bản backup nhỏ hơn bản hiện tại (X-Force-Shrink), dọn queue cũ và không reload nếu server lỗi',
+                        fn: async () => {
+                            const bigOrders = Array.from({ length: 50 }, (_, i) => ({
+                                id: 'HD_OLD_' + i,
+                                createdAt: '2026-11-20T10:00:00+07:00',
+                                totalAmount: 50000,
+                                items: []
+                            }));
+                            let seenForceShrinkHeader = false;
+                            let failSave = false;
+                            const sb = bootSandbox({
+                                serverMode: true,
+                                initialServerDb: makeServerDb({
+                                    medicines: [makeBaseMed({ id: 'SP_CUR', stockUnits: 99 })],
+                                    orders: bigOrders,
+                                    purchaseReturns: [{ id: 'PTH-STALE-OLD' }]
+                                }),
+                                fetchHandler: async (url, init, srv) => {
+                                    if (url === '/api/database' && init.method === 'POST') {
+                                        if (failSave) {
+                                            return { ok: false, status: 500, async json() { return { error: 'disk_full' }; } };
+                                        }
+                                        seenForceShrinkHeader = (init.headers && init.headers['X-Force-Shrink'] === 'true');
+                                        const body = JSON.parse(init.body);
+                                        srv.medicines = body.medicines;
+                                        srv.orders = body.orders;
+                                        srv.vouchers = body.vouchers;
+                                        srv.stockInOrders = body.stockInOrders;
+                                        srv.purchaseReturns = body.purchaseReturns;
+                                        srv.version++;
+                                        return { ok: true, status: 200, async json() { return { ok: true, version: srv.version }; } };
+                                    }
+                                    return { ok: true, status: 200, async json() { return JSON.parse(JSON.stringify(srv)); } };
+                                }
+                            });
+                            const { Store, App } = sb.window;
+                            await Store.initPromise;
+                            Store._addToPendingQueue({ type: 'order', id: 'HD_PENDING_STALE', data: { id: 'HD_PENDING_STALE' } });
+
+                            const smallerBackup = JSON.stringify({
+                                settings: { pharmacyName: 'Restored Smaller' },
+                                medicines: [makeBaseMed({ id: 'SP_RESTORE_SMALL', stockUnits: 25 })],
+                                orders: [{ id: 'HD_SMALL_1', createdAt: '2026-11-01T10:00:00+07:00', totalAmount: 100000, items: [] }],
+                                stockInOrders: [{ id: 'PN_SMALL_1', createdAt: '2026-11-01T08:00:00+07:00', totalAmount: 80000, items: [] }],
+                                vouchers: [{ id: 'PT_SMALL_1', type: 'receipt', amount: 100000, createdAt: '2026-11-01T10:00:00+07:00' }],
+                                customers: [],
+                                suppliers: []
+                                // Cố ý không có purchaseReturns để kiểm tra dọn mảng cũ
+                            });
+
+                            // Case 1: Server lưu thất bại -> KHÔNG được reload
+                            failSave = true;
+                            const okFail = await App.importBackup({ target: { files: [{ name: 'small.json', _content: smallerBackup }] } });
+                            assert.strictEqual(okFail, false, 'Khi server trả lỗi 500, App.importBackup phải trả false');
+                            assert.strictEqual(sb.spies.reloaded, false, 'Khi server lỗi KHÔNG được gọi location.reload()');
+
+                            // Case 2: Server lưu thành công -> phải gửi X-Force-Shrink: true, dọn stale queue/returns và reload
+                            failSave = false;
+                            const okPass = await App.importBackup({ target: { files: [{ name: 'small.json', _content: smallerBackup }] } });
+                            assert.strictEqual(okPass, true);
+                            assert.strictEqual(seenForceShrinkHeader, true, 'Phục hồi bản nhỏ hơn hiện tại phải gửi header X-Force-Shrink: true');
+                            assert.strictEqual(sb.getServerState().orders.length, 1, 'Server phải nhận bản backup nhỏ hơn (1 đơn)');
+                            assert.strictEqual(sb.getServerState().purchaseReturns.length, 0, 'Phải dọn sạch purchaseReturns cũ khi file backup không có');
+                            assert.strictEqual(Store._getPendingQueue().length, 0, 'Phải xóa sạch PENDING_QUEUE cũ khi phục hồi');
+                            assert.strictEqual(sb.spies.reloaded, true, 'Sau khi lưu server thành công mới gọi location.reload()');
+                        }
                     }
                 ]
             }
