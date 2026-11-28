@@ -351,8 +351,8 @@ const AuditLogModule = {
         let html = '';
         html += `
             <button onclick="AuditLogModule.goToPage(${this.currentPage - 1})" 
-                    ${this.currentPage === 1 ? 'disabled class="opacity-40 cursor-not-allowed"' : 'class="hover:bg-slate-200 cursor-pointer"'} 
-                    class="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold transition">
+                    ${this.currentPage === 1 ? 'disabled' : ''} 
+                    class="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold transition ${this.currentPage === 1 ? 'opacity-40 cursor-not-allowed' : 'hover:bg-slate-200 cursor-pointer'}">
                 Trước
             </button>
         `;
@@ -371,8 +371,8 @@ const AuditLogModule = {
 
         html += `
             <button onclick="AuditLogModule.goToPage(${this.currentPage + 1})" 
-                    ${this.currentPage === totalPages ? 'disabled class="opacity-40 cursor-not-allowed"' : 'class="hover:bg-slate-200 cursor-pointer"'} 
-                    class="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold transition">
+                    ${this.currentPage === totalPages ? 'disabled' : ''} 
+                    class="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-bold transition ${this.currentPage === totalPages ? 'opacity-40 cursor-not-allowed' : 'hover:bg-slate-200 cursor-pointer'}">
                 Sau
             </button>
         `;
@@ -393,7 +393,13 @@ const AuditLogModule = {
         }
 
         const lines = [];
-        const csvCell = (v) => `"${String(v || '').replace(/"/g, '""')}"`;
+        const csvCell = (window.ExportService && typeof ExportService.csvCell === 'function')
+            ? (v) => ExportService.csvCell(v)
+            : (v) => {
+                let s = String(v ?? '').replace(/"/g, '""');
+                if (/^[\s\t\r\n]*[=+\-@]/.test(s)) s = "'" + s;
+                return `"${s}"`;
+            };
         lines.push(`${csvCell('Nhân viên')},${csvCell('Tính năng')},${csvCell('Thời gian')},${csvCell('Chi tiết')}`);
 
         filtered.forEach(item => {

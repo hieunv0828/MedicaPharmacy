@@ -52,10 +52,13 @@ const ExportService = {
         }
     },
 
-    // Hàm escape ký tự đặc biệt trong CSV
+    // Hàm escape ký tự đặc biệt trong CSV và vô hiệu hóa CSV Formula Injection (=, +, -, @)
     csvCell(val) {
         if (val === null || val === undefined) return '""';
         let str = String(val).replace(/"/g, '""');
+        if (/^[\s\t\r\n]*[=+\-@]/.test(str)) {
+            str = "'" + str;
+        }
         return `"${str}"`;
     },
 

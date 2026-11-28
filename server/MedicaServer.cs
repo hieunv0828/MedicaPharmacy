@@ -719,12 +719,53 @@ namespace MedicaPharmacy
                             return;
                         }
 
-                        if (rawUrl == "/" || rawUrl.Equals("/index.html", StringComparison.OrdinalIgnoreCase))
+                        string decodedUrl;
+                        try { decodedUrl = Uri.UnescapeDataString(rawUrl); }
+                        catch { decodedUrl = rawUrl; }
+
+                        if (decodedUrl.IndexOf('\0') >= 0)
                         {
-                            rawUrl = "/index.html";
+                            SendResponse(stream, 403, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Forbidden"));
+                            return;
                         }
-                        string cleanPath = rawUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-                        string filePath = Path.Combine(_webRoot, cleanPath);
+
+                        if (decodedUrl == "/" || decodedUrl.Equals("/index.html", StringComparison.OrdinalIgnoreCase))
+                        {
+                            decodedUrl = "/index.html";
+                        }
+
+                        string cleanPath = decodedUrl.TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+                        string rootFull = Path.GetFullPath(_webRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                        string filePath;
+                        try
+                        {
+                            filePath = Path.GetFullPath(Path.Combine(_webRoot, cleanPath));
+                        }
+                        catch
+                        {
+                            SendResponse(stream, 403, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Forbidden"));
+                            return;
+                        }
+
+                        // Chặn Path Traversal ra ngoài _webRoot
+                        if (!filePath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            SendResponse(stream, 403, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Forbidden"));
+                            return;
+                        }
+
+                        // Chặn truy cập trực tiếp vào thư mục dữ liệu data/, server/ và các file transaction nội bộ
+                        string relPath = filePath.Substring(rootFull.Length).Replace('\\', '/');
+                        if (relPath.Equals("data", StringComparison.OrdinalIgnoreCase) ||
+                            relPath.StartsWith("data/", StringComparison.OrdinalIgnoreCase) ||
+                            relPath.Equals("server", StringComparison.OrdinalIgnoreCase) ||
+                            relPath.StartsWith("server/", StringComparison.OrdinalIgnoreCase) ||
+                            relPath.EndsWith(".txbak", StringComparison.OrdinalIgnoreCase) ||
+                            relPath.EndsWith(".tx_journal", StringComparison.OrdinalIgnoreCase))
+                        {
+                            SendResponse(stream, 403, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Forbidden"));
+                            return;
+                        }
 
                         if (File.Exists(filePath))
                         {
@@ -746,7 +787,7 @@ namespace MedicaPharmacy
 
         private void SendResponse(NetworkStream stream, int statusCode, string contentType, byte[] bodyBytes, bool allowGzip = false)
         {
-            string statusText = (statusCode == 200) ? "OK" : (statusCode == 404 ? "Not Found" : (statusCode == 400 ? "Bad Request" : "Error"));
+            string statusText = (statusCode == 200) ? "OK" : (statusCode == 404 ? "Not Found" : (statusCode == 403 ? "Forbidden" : (statusCode == 400 ? "Bad Request" : (statusCode == 409 ? "Conflict" : "Error"))));
             
             bool isGzipped = false;
             byte[] outputBytes = bodyBytes;
@@ -783,7 +824,7 @@ namespace MedicaPharmacy
             }
             sb.Append("Access-Control-Allow-Origin: *\r\n");
             sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: Content-Type\r\n");
+            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Base-Version, X-Force-Shrink, X-Force-Version\r\n");
             if (contentType.StartsWith("application/json") || contentType.Contains("text/html") || contentType.Contains("javascript") || contentType.Contains("text/css"))
             {
                 sb.Append("Cache-Control: no-cache, no-store, must-revalidate\r\n");
@@ -969,88 +1010,108 @@ namespace MedicaPharmacy
                         return;
                     }
 
-                    // Journal tồn tại nhưng không committed: Giao dịch bị ngắt quãng giữa chừng khi chưa hoàn tất.
-                    // Đọc danh sách file để hoàn nguyên file cũ và xóa file mới tạo
+                    // Journal tồn tại nhưng không committed (hoặc bị hỏng JSON): Giao dịch bị ngắt quãng giữa chừng khi chưa hoàn tất.
+                    // Đọc danh sách file (nếu journal hợp lệ) để hoàn nguyên file cũ và xóa file mới tạo;
+                    // Nếu journal bị hỏng JSON vẫn phải phục hồi các file sống từ .txbak hợp lệ và KHÔNG BAO GIỜ xóa mất .txbak khi file sống đang hỏng.
+                    Dictionary<string, object> jData = null;
+                    bool journalParsed = false;
                     try
                     {
-                        var serializer = new JavaScriptSerializer();
-                        var jData = serializer.Deserialize<Dictionary<string, object>>(journalText);
-                        if (jData != null)
-                        {
-                            var preExisting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            if (jData.ContainsKey("preExisting") && jData["preExisting"] is ArrayList)
-                            {
-                                foreach (var p in (ArrayList)jData["preExisting"])
-                                {
-                                    if (p != null) preExisting.Add(p.ToString());
-                                }
-                            }
-
-                            bool allFilesRestored = true;
-
-                            // 1. Phục hồi các file đã tồn tại trước đó từ .txbak
-                            foreach (string txbak in txbakFiles)
-                            {
-                                try
-                                {
-                                    string liveFile = txbak.Substring(0, txbak.Length - ".txbak".Length);
-                                    File.Copy(txbak, liveFile, true);
-                                    File.Delete(txbak);
-                                    AppendLimitedErrorLog("save_err.txt", string.Format("Đã hoàn nguyên: {0} từ {1}", liveFile, txbak));
-                                }
-                                catch (Exception ex)
-                                {
-                                    allFilesRestored = false;
-                                    AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi hoàn nguyên file {0}: {1}", txbak, ex.Message));
-                                }
-                            }
-
-                            // 2. Xóa các file mới tạo trong giao dịch dở dang (có trong targets nhưng không có trong preExisting)
-                            if (jData.ContainsKey("targets") && jData["targets"] is ArrayList)
-                            {
-                                foreach (var t in (ArrayList)jData["targets"])
-                                {
-                                    if (t != null)
-                                    {
-                                        string tPath = t.ToString();
-                                        if (!preExisting.Contains(tPath) && File.Exists(tPath))
-                                        {
-                                            try
-                                            {
-                                                File.Delete(tPath);
-                                                AppendLimitedErrorLog("save_err.txt", string.Format("Đã xóa file mới tạo trong giao dịch dở dang: {0}", tPath));
-                                            }
-                                            catch (Exception delEx)
-                                            {
-                                                allFilesRestored = false;
-                                                AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi xóa file mới {0}: {1}", tPath, delEx.Message));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Dọn dẹp các file .tmp còn dang dở trong thư mục data
-                            foreach (string tmp in tmpFiles) { try { File.Delete(tmp); } catch { } }
-
-                            // CHỈ XÓA JOURNAL KHI TẤT CẢ FILE ĐÃ ĐƯỢC PHỤC HỒI / DỌN DẸP THÀNH CÔNG 100%!
-                            if (allFilesRestored)
-                            {
-                                try { File.Delete(journalPath); } catch { }
-                                _recoveryBlocked = false;
-                            }
-                            else
-                            {
-                                _recoveryBlocked = true;
-                                AppendLimitedErrorLog("save_err.txt", "Cảnh báo an toàn: Phục hồi chưa hoàn tất 100%. GIỮ LẠI .tx_journal và các file .txbak; khóa ghi hệ thống đến khi phục hồi thành công.");
-                            }
-                            return;
-                        }
+                        var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                        jData = serializer.Deserialize<Dictionary<string, object>>(journalText);
+                        journalParsed = (jData != null);
                     }
                     catch (Exception jEx)
                     {
                         AppendLimitedErrorLog("save_err.txt", "Lỗi phân tích journal: " + jEx.Message);
                     }
+
+                    bool allFilesRestored = true;
+
+                    // 1. Phục hồi các file đã tồn tại trước đó từ .txbak hợp lệ
+                    foreach (string txbak in txbakFiles)
+                    {
+                        try
+                        {
+                            string liveFile = txbak.Substring(0, txbak.Length - ".txbak".Length);
+                            if (IsValidJsonFile(txbak))
+                            {
+                                File.Copy(txbak, liveFile, true);
+                                if (IsValidJsonFile(liveFile))
+                                {
+                                    File.Delete(txbak);
+                                    AppendLimitedErrorLog("save_err.txt", string.Format("Đã hoàn nguyên: {0} từ {1}", liveFile, txbak));
+                                }
+                                else
+                                {
+                                    allFilesRestored = false;
+                                }
+                            }
+                            else
+                            {
+                                allFilesRestored = false;
+                                AppendLimitedErrorLog("save_err.txt", string.Format("Cảnh báo: Bản sao {0} không hợp lệ, giữ nguyên để tránh mất dữ liệu.", txbak));
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            allFilesRestored = false;
+                            AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi hoàn nguyên file {0}: {1}", txbak, ex.Message));
+                        }
+                    }
+
+                    // 2. Xóa các file mới tạo trong giao dịch dở dang (chỉ khi journal parse được)
+                    if (journalParsed)
+                    {
+                        var preExisting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (jData.ContainsKey("preExisting") && jData["preExisting"] is ArrayList)
+                        {
+                            foreach (var p in (ArrayList)jData["preExisting"])
+                            {
+                                if (p != null) preExisting.Add(p.ToString());
+                            }
+                        }
+
+                        if (jData.ContainsKey("targets") && jData["targets"] is ArrayList)
+                        {
+                            foreach (var t in (ArrayList)jData["targets"])
+                            {
+                                if (t != null)
+                                {
+                                    string tPath = t.ToString();
+                                    if (!preExisting.Contains(tPath) && File.Exists(tPath))
+                                    {
+                                        try
+                                        {
+                                            File.Delete(tPath);
+                                            AppendLimitedErrorLog("save_err.txt", string.Format("Đã xóa file mới tạo trong giao dịch dở dang: {0}", tPath));
+                                        }
+                                        catch (Exception delEx)
+                                        {
+                                            allFilesRestored = false;
+                                            AppendLimitedErrorLog("save_err.txt", string.Format("Lỗi xóa file mới {0}: {1}", tPath, delEx.Message));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Dọn dẹp các file .tmp còn dang dở trong thư mục data
+                    foreach (string tmp in tmpFiles) { try { File.Delete(tmp); } catch { } }
+
+                    // CHỈ XÓA JOURNAL KHI TẤT CẢ FILE ĐÃ ĐƯỢC PHỤC HỒI / DỌN DẸP THÀNH CÔNG 100%!
+                    if (allFilesRestored)
+                    {
+                        try { File.Delete(journalPath); } catch { }
+                        _recoveryBlocked = false;
+                    }
+                    else
+                    {
+                        _recoveryBlocked = true;
+                        AppendLimitedErrorLog("save_err.txt", "Cảnh báo an toàn: Phục hồi chưa hoàn tất 100%. GIỮ LẠI .tx_journal và các file .txbak; khóa ghi hệ thống đến khi phục hồi thành công.");
+                    }
+                    return;
                 }
 
                 // Nếu không có journal nhưng còn file .txbak mồ côi:
@@ -1063,24 +1124,38 @@ namespace MedicaPharmacy
                         try
                         {
                             string liveFile = txbak.Substring(0, txbak.Length - ".txbak".Length);
-                            if (File.Exists(liveFile))
+                            bool liveValid = File.Exists(liveFile) && IsValidJsonFile(liveFile);
+                            if (liveValid)
                             {
                                 DateTime liveTime = File.GetLastWriteTimeUtc(liveFile);
                                 DateTime bakTime = File.GetLastWriteTimeUtc(txbak);
-                                // Nếu file sống mới hơn hoặc bằng file backup: đây là backup còn sót của giao dịch đã commit thành công!
-                                // TUYỆT ĐỐI KHÔNG GHI ĐÈ LÊN FILE SỐNG! Chỉ xóa bỏ file .txbak mồ côi
+                                // Chỉ bỏ qua rollback nếu file sống hợp lệ JSON và mới hơn/bằng backup
                                 if (liveTime >= bakTime)
                                 {
-                                    AppendLimitedErrorLog("save_err.txt", string.Format("Bỏ qua rollback file {0} vì file sống mới hơn hoặc bằng file backup. Đang xóa .txbak mồ côi...", liveFile));
+                                    AppendLimitedErrorLog("save_err.txt", string.Format("Bỏ qua rollback file {0} vì file sống hợp lệ và mới hơn hoặc bằng file backup. Đang xóa .txbak mồ côi...", liveFile));
                                     try { File.Delete(txbak); } catch { allOrphansHandled = false; }
                                     continue;
                                 }
                             }
 
-                            // Chỉ khôi phục khi file sống không tồn tại hoặc cũ hơn file backup dang dở
-                            File.Copy(txbak, liveFile, true);
-                            File.Delete(txbak);
-                            AppendLimitedErrorLog("save_err.txt", string.Format("Đã hoàn nguyên: {0} từ {1}", liveFile, txbak));
+                            // Phục hồi nếu file sống không tồn tại, bị corrupt JSON, hoặc cũ hơn backup
+                            if (IsValidJsonFile(txbak))
+                            {
+                                File.Copy(txbak, liveFile, true);
+                                if (IsValidJsonFile(liveFile))
+                                {
+                                    File.Delete(txbak);
+                                    AppendLimitedErrorLog("save_err.txt", string.Format("Đã hoàn nguyên: {0} từ {1}", liveFile, txbak));
+                                }
+                                else
+                                {
+                                    allOrphansHandled = false;
+                                }
+                            }
+                            else
+                            {
+                                allOrphansHandled = false;
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -1111,6 +1186,68 @@ namespace MedicaPharmacy
             catch (Exception ex)
             {
                 AppendLimitedErrorLog("save_err.txt", "Lỗi RecoverInterruptedTransactions: " + ex.Message);
+            }
+        }
+
+        private bool IsValidJsonFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                return serializer.DeserializeObject(raw) != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void PartitionCollectionByYear(
+            Dictionary<string, object> dict,
+            string dictKey,
+            string filePrefix,
+            string curYear,
+            Dictionary<string, string> filesToWrite,
+            JavaScriptSerializer serializer)
+        {
+            if (!dict.ContainsKey(dictKey) || !(dict[dictKey] is ArrayList)) return;
+
+            var list = (ArrayList)dict[dictKey];
+            var byYear = new Dictionary<string, List<object>>();
+
+            foreach (var item in list)
+            {
+                string y = curYear;
+                if (item is Dictionary<string, object>)
+                {
+                    var d = (Dictionary<string, object>)item;
+                    if (d.ContainsKey("createdAt")) y = ExtractYear(d["createdAt"], curYear);
+                    else if (d.ContainsKey("date")) y = ExtractYear(d["date"], curYear);
+                }
+                if (!byYear.ContainsKey(y)) byYear[y] = new List<object>();
+                byYear[y].Add(item);
+            }
+
+            if (byYear.Count == 0) byYear[curYear] = new List<object>();
+
+            var writtenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in byYear)
+            {
+                string fPath = Path.Combine(_dataDir, string.Format("{0}_{1}.json", filePrefix, kvp.Key));
+                filesToWrite[fPath] = serializer.Serialize(kvp.Value);
+                writtenPaths.Add(fPath);
+            }
+
+            // Làm sạch các file partition năm cũ không còn bản ghi nào để tránh dữ liệu đã xóa hồi sinh sau restart
+            foreach (string existingPath in Directory.GetFiles(_dataDir, filePrefix + "_*.json"))
+            {
+                if (!writtenPaths.Contains(existingPath))
+                {
+                    filesToWrite[existingPath] = "[]";
+                }
             }
         }
 
@@ -1532,117 +1669,11 @@ namespace MedicaPharmacy
 
                 string curYear = DateTime.Now.Year.ToString();
 
-                // 2. Phân vùng Đơn bán hàng (Orders) theo từng năm
-                if (dict.ContainsKey("orders") && dict["orders"] is ArrayList)
-                {
-                    var list = (ArrayList)dict["orders"];
-                    var byYear = new Dictionary<string, List<object>>();
-
-                    foreach (var item in list)
-                    {
-                        string y = curYear;
-                        if (item is Dictionary<string, object>)
-                        {
-                            var d = (Dictionary<string, object>)item;
-                            if (d.ContainsKey("createdAt")) y = ExtractYear(d["createdAt"], curYear);
-                            else if (d.ContainsKey("date")) y = ExtractYear(d["date"], curYear);
-                        }
-                        if (!byYear.ContainsKey(y)) byYear[y] = new List<object>();
-                        byYear[y].Add(item);
-                    }
-
-                    if (byYear.Count == 0) byYear[curYear] = new List<object>();
-
-                    foreach (var kvp in byYear)
-                    {
-                        string fPath = Path.Combine(_dataDir, string.Format("orders_{0}.json", kvp.Key));
-                        filesToWrite[fPath] = serializer.Serialize(kvp.Value);
-                    }
-                }
-
-                // 3. Phân vùng Phiếu nhập kho (Stock-in) theo từng năm
-                if (dict.ContainsKey("stockInOrders") && dict["stockInOrders"] is ArrayList)
-                {
-                    var list = (ArrayList)dict["stockInOrders"];
-                    var byYear = new Dictionary<string, List<object>>();
-
-                    foreach (var item in list)
-                    {
-                        string y = curYear;
-                        if (item is Dictionary<string, object>)
-                        {
-                            var d = (Dictionary<string, object>)item;
-                            if (d.ContainsKey("createdAt")) y = ExtractYear(d["createdAt"], curYear);
-                            else if (d.ContainsKey("date")) y = ExtractYear(d["date"], curYear);
-                        }
-                        if (!byYear.ContainsKey(y)) byYear[y] = new List<object>();
-                        byYear[y].Add(item);
-                    }
-
-                    if (byYear.Count == 0) byYear[curYear] = new List<object>();
-
-                    foreach (var kvp in byYear)
-                    {
-                        string fPath = Path.Combine(_dataDir, string.Format("stockin_{0}.json", kvp.Key));
-                        filesToWrite[fPath] = serializer.Serialize(kvp.Value);
-                    }
-                }
-
-                // 4. Phân vùng Sổ quỹ thu chi (Vouchers) theo từng năm
-                if (dict.ContainsKey("vouchers") && dict["vouchers"] is ArrayList)
-                {
-                    var list = (ArrayList)dict["vouchers"];
-                    var byYear = new Dictionary<string, List<object>>();
-
-                    foreach (var item in list)
-                    {
-                        string y = curYear;
-                        if (item is Dictionary<string, object>)
-                        {
-                            var d = (Dictionary<string, object>)item;
-                            if (d.ContainsKey("createdAt")) y = ExtractYear(d["createdAt"], curYear);
-                            else if (d.ContainsKey("date")) y = ExtractYear(d["date"], curYear);
-                        }
-                        if (!byYear.ContainsKey(y)) byYear[y] = new List<object>();
-                        byYear[y].Add(item);
-                    }
-
-                    if (byYear.Count == 0) byYear[curYear] = new List<object>();
-
-                    foreach (var kvp in byYear)
-                    {
-                        string fPath = Path.Combine(_dataDir, string.Format("vouchers_{0}.json", kvp.Key));
-                        filesToWrite[fPath] = serializer.Serialize(kvp.Value);
-                    }
-                }
-
-                // 5. Phân vùng Phiếu trả hàng tổng hợp (Returns) theo từng năm
-                if (dict.ContainsKey("purchaseReturns") && dict["purchaseReturns"] is ArrayList)
-                {
-                    var list = (ArrayList)dict["purchaseReturns"];
-                    var byYear = new Dictionary<string, List<object>>();
-
-                    foreach (var item in list)
-                    {
-                        string y = curYear;
-                        if (item is Dictionary<string, object>)
-                        {
-                            var d = (Dictionary<string, object>)item;
-                            if (d.ContainsKey("createdAt")) y = ExtractYear(d["createdAt"], curYear);
-                            else if (d.ContainsKey("date")) y = ExtractYear(d["date"], curYear);
-                        }
-                        if (!byYear.ContainsKey(y)) byYear[y] = new List<object>();
-                        byYear[y].Add(item);
-                    }
-
-                    if (byYear.Count == 0) byYear[curYear] = new List<object>();
-
-                    foreach (var kvp in byYear)
-                    {
-                        string fPath = Path.Combine(_dataDir, string.Format("returns_{0}.json", kvp.Key));
-                        filesToWrite[fPath] = serializer.Serialize(kvp.Value);
-                    }
-                }
+                // 2-5. Phân vùng Orders / Stock-in / Vouchers / PurchaseReturns theo từng năm + làm sạch năm rỗng
+                PartitionCollectionByYear(dict, "orders", "orders", curYear, filesToWrite, serializer);
+                PartitionCollectionByYear(dict, "stockInOrders", "stockin", curYear, filesToWrite, serializer);
+                PartitionCollectionByYear(dict, "vouchers", "vouchers", curYear, filesToWrite, serializer);
+                PartitionCollectionByYear(dict, "purchaseReturns", "returns", curYear, filesToWrite, serializer);
 
                 return CommitAllFilesTransactionally(filesToWrite);
             }

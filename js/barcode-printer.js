@@ -170,6 +170,10 @@ window.BarcodePrinterModule = {
         const priceFormatted = (priceNum).toLocaleString('vi-VN') + ' VNĐ';
         const barcodeSvg = this.generateBarcodeSVG(barcodeCode);
 
+        const tpl = this.templates[this.currentTemplate] || this.templates['roll_3_104x22'];
+        const labelW = tpl.labelWidthMm || 33;
+        const labelH = tpl.labelHeightMm || 21;
+
         // Khung viền tem: khi xem preview hiển thị viền bo góc nhẹ như ảnh bóc dán thực tế, khi in thì sạch sẽ
         const borderStyle = isPreview 
             ? 'border border-slate-300 rounded-lg shadow-2xs hover:border-purple-400 bg-white transition hover:shadow-xs' 
@@ -177,7 +181,7 @@ window.BarcodePrinterModule = {
 
         return `
             <div class="barcode-label-box ${borderStyle}" 
-                 style="width: 33mm; height: 21mm; max-height: 21mm; box-sizing: border-box; padding: 0.8mm 1.2mm; display: flex; flex-direction: column; justify-content: space-between; align-items: center; text-align: center; overflow: hidden; background: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
+                 style="width: ${labelW}mm; height: ${labelH}mm; max-height: ${labelH}mm; box-sizing: border-box; padding: 0.8mm 1.2mm; display: flex; flex-direction: column; justify-content: space-between; align-items: center; text-align: center; overflow: hidden; background: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
                 
                 <!-- Dòng 1: Tên sản phẩm / thuốc -->
                 <div class="label-name" style="font-size: 7.5pt; font-weight: 700; color: #0f172a; line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${title}">
@@ -604,6 +608,11 @@ window.BarcodePrinterModule = {
             rows.push(rowItems);
         }
 
+        const pageW = tpl.pageWidthMm || 104;
+        const pageH = tpl.pageHeightMm || 22;
+        const labelW = tpl.labelWidthMm || 33;
+        const labelH = tpl.labelHeightMm || 21;
+
         let rowsHtml = '';
         rows.forEach((row, rIdx) => {
             let cellsHtml = '';
@@ -611,13 +620,13 @@ window.BarcodePrinterModule = {
                 if (item) {
                     cellsHtml += this.renderSingleLabelHTML(item, false);
                 } else {
-                    cellsHtml += `<div style="width: 33mm; height: 21mm; visibility: hidden;"></div>`;
+                    cellsHtml += `<div style="width: ${labelW}mm; height: ${labelH}mm; visibility: hidden;"></div>`;
                 }
             });
 
             const isLast = (rIdx === rows.length - 1);
             rowsHtml += `
-                <div class="label-row" style="width: 104mm; height: 22mm; max-height: 22mm; display: flex; flex-direction: row; justify-content: space-between; align-items: center; ${!isLast ? 'page-break-after: always; break-after: page;' : ''} box-sizing: border-box; overflow: hidden; padding: 0.5mm 1mm;">
+                <div class="label-row" style="width: ${pageW}mm; height: ${pageH}mm; max-height: ${pageH}mm; display: flex; flex-direction: row; justify-content: space-between; align-items: center; ${!isLast ? 'page-break-after: always; break-after: page;' : ''} box-sizing: border-box; overflow: hidden; padding: 0.5mm 1mm;">
                     ${cellsHtml}
                 </div>
             `;
@@ -631,7 +640,7 @@ window.BarcodePrinterModule = {
                 <title>In Tem Mã Vạch - MedicaPharmacy</title>
                 <style>
                     @page {
-                        size: 104mm 22mm;
+                        size: ${pageW}mm ${pageH}mm;
                         margin: 0mm;
                     }
                     * {
@@ -640,7 +649,7 @@ window.BarcodePrinterModule = {
                         padding: 0;
                     }
                     html, body {
-                        width: 104mm;
+                        width: ${pageW}mm;
                         margin: 0 !important;
                         padding: 0 !important;
                         background: #ffffff !important;
@@ -650,9 +659,9 @@ window.BarcodePrinterModule = {
                         print-color-adjust: exact;
                     }
                     .label-row {
-                        width: 104mm;
-                        height: 22mm;
-                        max-height: 22mm;
+                        width: ${pageW}mm;
+                        height: ${pageH}mm;
+                        max-height: ${pageH}mm;
                         display: flex;
                         flex-direction: row;
                         justify-content: space-between;
@@ -662,9 +671,9 @@ window.BarcodePrinterModule = {
                         padding: 0.5mm 1mm;
                     }
                     .barcode-label-box {
-                        width: 33mm;
-                        height: 21mm;
-                        max-height: 21mm;
+                        width: ${labelW}mm;
+                        height: ${labelH}mm;
+                        max-height: ${labelH}mm;
                         box-sizing: border-box;
                         padding: 0.8mm 1.2mm;
                         display: flex;

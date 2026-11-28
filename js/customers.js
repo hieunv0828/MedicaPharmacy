@@ -374,12 +374,12 @@ const CustomersModule = {
                                     title="Xem lịch sử hóa đơn">
                                 <i data-lucide="receipt" class="w-4 h-4"></i>
                             </button>
-                            <button onclick="CustomersModule.openEditCustomerModal('${c.id}')" 
+                            <button onclick="CustomersModule.openEditCustomerModal('${(c.id || '').replace(/'/g, "\\'")}', '${safePhone}')" 
                                     class="p-1.5 text-slate-700 hover:text-sky-600 hover:bg-sky-50 rounded-lg transition ghost-btn cursor-pointer" 
                                     title="Chỉnh sửa thông tin khách">
                                 <i data-lucide="edit-3" class="w-4 h-4"></i>
                             </button>
-                            <button onclick="CustomersModule.deleteCustomerConfirm('${c.id}')" 
+                            <button onclick="CustomersModule.deleteCustomerConfirm('${(c.id || '').replace(/'/g, "\\'")}', '${safePhone}')" 
                                     class="p-1.5 text-slate-700 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition ghost-btn cursor-pointer" 
                                     title="Xóa khách hàng">
                                 <i data-lucide="trash-2" class="w-4 h-4"></i>
@@ -624,13 +624,31 @@ const CustomersModule = {
         if (window.lucide) lucide.createIcons();
     },
 
-    openEditCustomerModal(id) {
-        const cust = Store.getCustomerById(id);
+    _findCustomer(id, phone = '') {
+        const customers = Store.getCustomers();
+        const normPhone = phone ? Store.normalizePhone(phone) : '';
+        if (id && normPhone) {
+            const exact = customers.find(c => c.id === id && Store.normalizePhone(c.phone) === normPhone);
+            if (exact) return exact;
+        }
+        if (id === 'Cá nhân') {
+            return normPhone ? (customers.find(c => Store.normalizePhone(c.phone) === normPhone) || null) : null;
+        }
+        if (normPhone) {
+            const byPhone = customers.find(c => Store.normalizePhone(c.phone) === normPhone);
+            if (byPhone) return byPhone;
+        }
+        return id ? (Store.getCustomerById(id) || null) : null;
+    },
+
+    openEditCustomerModal(id, phone = '') {
+        const cust = this._findCustomer(id, phone);
         if (!cust) {
             App.showToast('Không tìm thấy thông tin khách hàng.', 'error');
             return;
         }
 
+        this._editingCustomerOrigPhone = cust.phone || '';
         const modal = document.getElementById('modal-customer-edit');
         if (!modal) return;
 
@@ -648,6 +666,7 @@ const CustomersModule = {
     },
 
     closeEditCustomerModal() {
+        this._editingCustomerOrigPhone = '';
         const modal = document.getElementById('modal-customer-edit');
         if (modal) modal.classList.add('hidden');
     },
@@ -674,12 +693,14 @@ const CustomersModule = {
 
         const saved = Store.saveCustomer({
             id: id || undefined,
+            _origPhone: this._editingCustomerOrigPhone || phone || '',
             name: name,
             phone: phone,
             points: points,
             address: address,
             note: note
         });
+        this._editingCustomerOrigPhone = '';
 
         this.closeEditCustomerModal();
         this.renderSummaryCards();
@@ -689,12 +710,12 @@ const CustomersModule = {
         if (window.AppUtils && AppUtils.playBeepSound) AppUtils.playBeepSound('success');
     },
 
-    deleteCustomerConfirm(id) {
-        const cust = Store.getCustomerById(id);
+    deleteCustomerConfirm(id, phone = '') {
+        const cust = this._findCustomer(id, phone);
         if (!cust) return;
 
         if (confirm(`Bạn có chắc chắn muốn xóa khách hàng "${cust.name}" (SĐT: ${cust.phone || 'Chưa có'}) khỏi hệ thống không?`)) {
-            Store.deleteCustomer(id);
+            Store.deleteCustomer(id, cust.phone || phone || null);
             this.renderSummaryCards();
             this.renderCustomersTable();
             App.showToast(`Đã xóa khách hàng ${cust.name}`, 'success');

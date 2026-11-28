@@ -104,8 +104,10 @@
             this.wrapper.appendChild(inputContainer);
             this.wrapper.appendChild(this.dropdown);
 
-            // Chèn wrapper vào đúng vị trí của select
-            this.select.parentNode.insertBefore(this.wrapper, this.select.nextSibling);
+            // Chèn wrapper vào đúng vị trí của select (bảo vệ nếu select chưa gắn vào DOM)
+            if (this.select && this.select.parentNode) {
+                this.select.parentNode.insertBefore(this.wrapper, this.select.nextSibling);
+            }
         }
 
         hookSelectProperty() {
@@ -246,10 +248,12 @@
                         displayLabel = sup.name;
                     }
                 }
+                this._lastSyncedDisplayLabel = displayLabel;
                 this.input.value = displayLabel;
                 this.input.title = displayLabel;
                 this.clearBtn.classList.remove('hidden');
             } else {
+                this._lastSyncedDisplayLabel = '';
                 this.input.value = '';
                 this.input.title = '';
                 this.clearBtn.classList.add('hidden');
@@ -262,8 +266,11 @@
             const svg = this.toggleBtn.querySelector('svg');
             if (svg) svg.classList.add('rotate-180');
 
-            // Render trước danh sách items để dropdown có chiều rộng và chiều cao thực tế
-            this.renderList(this.input.value);
+            // Nếu ô đang giữ nhãn hiển thị của mục đã chọn thì mở toàn bộ danh sách thay vì lọc theo chuỗi nhãn đó
+            const initialQuery = (this.select.value && this.input.value === this._lastSyncedDisplayLabel)
+                ? ''
+                : this.input.value;
+            this.renderList(initialQuery);
 
             // Căn lề thông minh tránh tràn mép phải màn hình hoặc dialog
             this.dropdown.style.left = '0';

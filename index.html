@@ -5507,6 +5507,7 @@
                         <thead class="bg-slate-100 text-[11px] font-bold text-slate-600 uppercase border-b border-slate-200">
                             <tr>
                                 <th class="p-2.5 text-center w-10">STT</th>
+                                <th class="p-2.5 w-24">Mã Thuốc</th>
                                 <th class="p-2.5">Tên Thuốc</th>
                                 <th class="p-2.5 w-32">Số Lô & HSD</th>
                                 <th class="p-2.5 text-center w-24">SL Hủy</th>
@@ -5519,7 +5520,7 @@
                         </tbody>
                         <tfoot class="bg-rose-50/50 font-bold border-t border-slate-200">
                             <tr>
-                                <td colspan="5" class="p-3 text-right text-slate-800 uppercase">Tổng Giá Trị Vốn Xuất Hủy:</td>
+                                <td colspan="6" class="p-3 text-right text-slate-800 uppercase">Tổng Giá Trị Vốn Xuất Hủy:</td>
                                 <td id="disposal-detail-total-amount" class="p-3 text-right text-rose-700 font-mono text-sm">0 đ</td>
                             </tr>
                         </tfoot>
@@ -5696,7 +5697,7 @@
     </div>
 
     <!-- Iframe ẩn hỗ trợ in tem nhãn trực tiếp không làm gián đoạn giao diện -->
-    <iframe id="barcode-print-iframe" style="display:none; position:fixed; width:0; height:0; border:0;"></iframe>
+    <iframe id="barcode-print-iframe" style="visibility:hidden; position:fixed; right:0; bottom:0; width:0; height:0; border:0;"></iframe>
 
     <!-- Application JavaScript Bundles -->
     <script src="vendor/JsBarcode.all.min.js"></script>

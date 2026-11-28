@@ -8,6 +8,11 @@ window._modalTopZIndex = 110;
 window.bringModalToFront = function(modalElementOrId) {
     const el = typeof modalElementOrId === 'string' ? document.getElementById(modalElementOrId) : modalElementOrId;
     if (!el) return;
+    if (el.id === 'modal-auth-login') {
+        const z = Math.max(window._modalTopZIndex || 110, 9999);
+        el.style.zIndex = z;
+        return;
+    }
     window._modalTopZIndex = Math.max(window._modalTopZIndex || 110, 110) + 10;
     el.style.zIndex = window._modalTopZIndex;
 };
@@ -520,21 +525,28 @@ const App = {
     },
 
     importBackup(event) {
-        const file = event.target.files[0];
-        if (!file) return;
+        const file = event && event.target && event.target.files ? event.target.files[0] : null;
+        if (!file) return Promise.resolve(false);
 
-        const reader = new FileReader();
-        reader.onload = (e) => {
-            const content = e.target.result;
-            const res = Store.importBackupJSON(content);
-            if (res.success) {
-                alert('Phục hồi dữ liệu từ file thành công! Trang web sẽ được làm mới.');
-                window.location.reload();
-            } else {
-                alert('Lỗi phục hồi dữ liệu: ' + res.message);
-            }
-        };
-        reader.readAsText(file);
+        return new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                const content = e.target.result;
+                const res = Store.importBackupJSON(content);
+                if (res.success) {
+                    if (Store.isServerMode && typeof Store.persistImmediately === 'function') {
+                        await Store.persistImmediately();
+                    }
+                    alert('Phục hồi dữ liệu từ file thành công! Trang web sẽ được làm mới.');
+                    window.location.reload();
+                    resolve(true);
+                } else {
+                    alert('Lỗi phục hồi dữ liệu: ' + res.message);
+                    resolve(false);
+                }
+            };
+            reader.readAsText(file);
+        });
     },
 
     resetToDemoData() {

@@ -865,7 +865,10 @@ const VouchersModule = {
         const targetType = document.getElementById('voucher-input-target-type')?.value;
         const targetName = document.getElementById('voucher-input-target-name')?.value.trim();
         const amountRaw = document.getElementById('voucher-input-amount')?.value;
-        const amount = parseFloat(amountRaw.toString().replace(/\D/g, '')) || 0;
+        const cleanedAmount = String(amountRaw || '').trim().replace(/[\s,đvn]+/gi, '').replace(/[^0-9.]/g, '');
+        const dotParts = cleanedAmount.split('.');
+        const normalizedAmount = dotParts.length > 2 ? dotParts.join('') : cleanedAmount;
+        const amount = parseFloat(normalizedAmount) || 0;
         const note = document.getElementById('voucher-input-note')?.value.trim();
         const isAccounting = document.getElementById('voucher-input-accounting')?.checked;
 

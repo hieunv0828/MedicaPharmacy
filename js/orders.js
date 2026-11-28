@@ -193,11 +193,31 @@ const OrdersModule = {
                 const rawAmount = o.totalAmount || 0;
                 const refundAmount = o.totalRefunded || 0;
                 if (isCash) {
-                    totalCashAmount += (rawAmount - refundAmount);
+                    totalCashAmount += rawAmount;
                 } else {
                     totalTransferAmount += rawAmount;
-                    if (refundAmount > 0) {
-                        totalCashAmount -= refundAmount;
+                }
+                if (refundAmount > 0) {
+                    if (Array.isArray(o.returns) && o.returns.length > 0) {
+                        let attributed = 0;
+                        o.returns.forEach(ret => {
+                            const rAmt = ret ? (ret.refundTotal || 0) : 0;
+                            if (rAmt <= 0) return;
+                            attributed += rAmt;
+                            if (ret.refundMethod === 'transfer') {
+                                totalTransferAmount -= rAmt;
+                            } else {
+                                totalCashAmount -= rAmt;
+                            }
+                        });
+                        const remainder = refundAmount - attributed;
+                        if (remainder > 0) {
+                            if (isCash) totalCashAmount -= remainder;
+                            else totalTransferAmount -= remainder;
+                        }
+                    } else {
+                        if (isCash) totalCashAmount -= refundAmount;
+                        else totalTransferAmount -= refundAmount;
                     }
                 }
             }
@@ -702,28 +722,33 @@ const OrdersModule = {
             const itemLineTotal = (item.total !== undefined) ? item.total : 
                 ((item.lineTotal !== undefined) ? item.lineTotal : ((item.price || item.unitPrice || 0) * (item.quantity ?? 1)));
 
+            const safeMedId = AppUtils.escapeHtml(item.medicineId || medId || '');
+            const safeMedName = AppUtils.escapeHtml(item.medicineName || '');
+            const safeUsage = AppUtils.escapeHtml(item.usage || '');
+            const safeUnit = AppUtils.escapeHtml(item.unit || '');
+
             itemsHtml += `
                 <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70 transition">
                     <td class="py-2.5 px-2 text-center text-slate-400 font-mono">${i + 1}</td>
                     <td class="py-2.5 px-2">
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                            <button type="button" onclick="OrdersModule.viewMedicineWarehouseDetails('${medId}')" 
+                            <button type="button" onclick="OrdersModule.viewMedicineWarehouseDetails('${safeMedId}')" 
                                 class="text-left font-bold text-emerald-700 hover:text-emerald-900 hover:underline inline-flex items-center gap-1.5 group cursor-pointer flex-wrap" 
                                 title="Nhấn để xem số lượng tồn kho & toàn bộ lịch sử xuất/nhập/bán của thuốc này">
-                                <span class="font-mono text-[11px] font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">${item.medicineId || medId}</span>
-                                <span class="text-xs sm:text-sm font-bold">${item.medicineName}</span>
+                                <span class="font-mono text-[11px] font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">${safeMedId}</span>
+                                <span class="text-xs sm:text-sm font-bold">${safeMedName}</span>
                                 <i data-lucide="external-link" class="w-3.5 h-3.5 opacity-70 group-hover:opacity-100 text-emerald-600 shrink-0"></i>
                             </button>
-                            <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 w-fit cursor-pointer hover:bg-emerald-100 transition" onclick="OrdersModule.viewMedicineWarehouseDetails('${medId}')" title="Tồn kho thực tế trong hệ thống">
+                            <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 w-fit cursor-pointer hover:bg-emerald-100 transition" onclick="OrdersModule.viewMedicineWarehouseDetails('${safeMedId}')" title="Tồn kho thực tế trong hệ thống">
                                 <i data-lucide="boxes" class="w-3 h-3 text-emerald-600"></i>
                                 <span>Tồn: ${stockDisplay}</span>
                             </span>
                         </div>
-                        ${item.usage ? `<div class="italic text-[11px] text-slate-500 mt-0.5">${item.usage}</div>` : ''}
+                        ${item.usage ? `<div class="italic text-[11px] text-slate-500 mt-0.5">${safeUsage}</div>` : ''}
                     </td>
                     <td class="py-2.5 px-2 text-center font-semibold text-slate-700">
-                        ${item.quantity} ${item.unit}
-                        ${returnedQty > 0 ? `<div class="text-[10px] text-rose-600 font-bold">(Đã trả: ${returnedQty} ${item.unit})</div>` : ''}
+                        ${item.quantity} ${safeUnit}
+                        ${returnedQty > 0 ? `<div class="text-[10px] text-rose-600 font-bold">(Đã trả: ${returnedQty} ${safeUnit})</div>` : ''}
                     </td>
                     <td class="py-2.5 px-2 text-right">${AppUtils.formatVND(item.price || item.unitPrice || 0)}</td>
                     <td class="py-2.5 px-2 text-right font-bold text-emerald-700">${AppUtils.formatVND(itemLineTotal)}</td>
@@ -785,7 +810,7 @@ const OrdersModule = {
                         <p class="text-slate-500">Khách hàng:</p>
                         ${order.customerPhone || (order.customerName && order.customerName !== 'Khách vãng lai') ? `
                             <button type="button" 
-                                    onclick="CustomersModule.openCustomerOrdersModal('${(order.customerPhone || order.customerId || order.customerName).replace(/'/g, "\\'")}');" 
+                                    onclick="CustomersModule.openCustomerOrdersModal('${AppUtils.escapeHtml((order.customerPhone || order.customerId || order.customerName).replace(/'/g, "\\'"))}');" 
                                     class="font-bold text-slate-800 hover:text-emerald-700 hover:underline cursor-pointer text-left flex items-center gap-1 mt-0.5" 
                                     title="Bấm để xem hồ sơ và lịch sử đơn hàng của khách">
                                 <span>${AppUtils.escapeHtml(order.customerName || 'Khách hàng')}</span>

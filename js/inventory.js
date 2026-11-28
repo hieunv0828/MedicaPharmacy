@@ -711,7 +711,7 @@ const InventoryModule = {
         document.getElementById('med-price-base').value = med.priceBase || 0;
 
         document.getElementById('med-stock-units').value = med.stockUnits || 0;
-        document.getElementById('med-min-stock').value = med.minStock || 50;
+        document.getElementById('med-min-stock').value = (med.minStock !== undefined && med.minStock !== null && med.minStock !== '') ? med.minStock : 50;
         document.getElementById('med-batch-no').value = med.batchNo || '';
         document.getElementById('med-expiry-date').value = med.expiryDate || '';
         document.getElementById('med-usage-default').value = med.usageDefault || '';
@@ -819,7 +819,7 @@ const InventoryModule = {
             priceBox: parseFloat(document.getElementById('med-price-box').value) || 0,
             priceSub: parseFloat(document.getElementById('med-price-sub').value) || 0,
             priceBase: parseFloat(document.getElementById('med-price-base').value) || 0,
-            stockUnits: parseInt(document.getElementById('med-stock-units').value) || 0,
+            stockUnits: parseFloat(document.getElementById('med-stock-units').value) || 0,
             minStock: parseInt(document.getElementById('med-min-stock').value) || 0,
             batchNo: document.getElementById('med-batch-no').value.trim(),
             expiryDate: document.getElementById('med-expiry-date').value,
@@ -967,6 +967,7 @@ const InventoryModule = {
         }
 
         this.editingStockInId = null;
+        this._appliedStockInEditSignature = null;
         const titleEl = document.getElementById('modal-stockin-title');
         if (titleEl) titleEl.innerHTML = `<i data-lucide="truck" class="w-5 h-5 text-emerald-600"></i> Lập Phiếu Nhập Kho Thuốc Mới`;
         const saveBtnText = document.getElementById('stockin-btn-save-text');
@@ -1009,6 +1010,7 @@ const InventoryModule = {
         if (!o) return;
 
         this.editingStockInId = orderId;
+        this._appliedStockInEditSignature = null;
 
         const titleEl = document.getElementById('modal-stockin-title');
         if (titleEl) titleEl.innerHTML = `<i data-lucide="edit-3" class="w-5 h-5 text-amber-600"></i> Chỉnh Sửa Phiếu Nhập Kho: <span class="font-mono text-amber-700">${orderId}</span>`;
@@ -1077,6 +1079,7 @@ const InventoryModule = {
             if (confirmed) return;
         }
         this.editingStockInId = null;
+        this._appliedStockInEditSignature = null;
         if (force) {
             this.pendingStockInRecord = null;
         }
@@ -1408,14 +1411,26 @@ const InventoryModule = {
                     pharmacist: settings.pharmacist || 'DS. Nguyễn Thanh Dung',
                     note: note
                 };
+                const editSignature = JSON.stringify({
+                    id: updatedRecord.id,
+                    supplierId,
+                    paymentMethod,
+                    note,
+                    totalAmount,
+                    items: this.stockInDraft.items
+                });
 
-                Store.updateStockInOrder(updatedRecord);
+                if (this._appliedStockInEditSignature !== editSignature) {
+                    Store.updateStockInOrder(updatedRecord);
+                    this._appliedStockInEditSignature = editSignature;
+                }
                 const saveSuccess = await Store.persistImmediately();
                 if (saveSuccess === false) {
                     alert(`⚠️ CẢNH BÁO: Cập nhật phiếu nhập [${updatedRecord.id}] chưa lưu được lên máy chủ!\n\nVui lòng bấm [Thử lưu lại máy chủ] sau khi kiểm tra kết nối mạng.`);
                     if (confirmBtn) confirmBtn.innerText = 'Thử lưu lại máy chủ';
                     return;
                 }
+                this._appliedStockInEditSignature = null;
 
                 AppUtils.playBeepSound('success');
                 this.isProcessingStockIn = false;
@@ -3172,13 +3187,13 @@ const InventoryModule = {
         }
 
         const supSel = document.getElementById('general-return-supplier');
-        const supplierId = supSel ? supSel.value : '';
+        const supplierId = supSel ? supSel.value.trim() : '';
         let supplierName = '';
-        if (supSel && supSel.selectedIndex >= 0) {
+        if (supSel && supSel.selectedIndex >= 0 && supplierId) {
             supplierName = supSel.options[supSel.selectedIndex].text.split('(')[0].trim();
         }
 
-        if (!supplierId && !supplierName) {
+        if (!supplierId) {
             alert('Vui lòng chọn Nhà Cung Cấp nhận lại hàng!');
             return;
         }
@@ -4061,7 +4076,7 @@ const InventoryModule = {
         } else if (unit === med.subUnit && (med.subRatio || 1) > 1) {
             maxInUnit = availableUnits / med.subRatio;
         }
-        maxInUnit = Math.round(maxInUnit * 1000) / 1000;
+        maxInUnit = Math.floor((maxInUnit + 1e-9) * 1000) / 1000;
 
         if (hintEl) {
             hintEl.innerText = `Tồn kho khả dụng: ${AppUtils.formatNumber(maxInUnit)} ${unit} (${AppUtils.formatNumber(availableUnits)} ${med.baseUnit || 'đơn vị'})`;
@@ -4110,7 +4125,7 @@ const InventoryModule = {
         } else if (unit === med.subUnit && (med.subRatio || 1) > 1) {
             maxInUnit = availableUnits / med.subRatio;
         }
-        maxInUnit = Math.round(maxInUnit * 1000) / 1000;
+        maxInUnit = Math.floor((maxInUnit + 1e-9) * 1000) / 1000;
 
         if (qty > maxInUnit) {
             qtyInput.classList.add('border-rose-500', 'bg-rose-50', 'text-rose-700');
@@ -4175,11 +4190,11 @@ const InventoryModule = {
             }, 0);
 
         const currentStock = med.stockUnits || 0;
-        if (currentStock < (alreadyInDraftUnits + unitsToDeduct)) {
+        if (currentStock + 1e-9 < (alreadyInDraftUnits + unitsToDeduct)) {
             let maxInUnit = Math.max(0, currentStock - alreadyInDraftUnits);
             if (unit === med.packUnit && (med.packRatio || 1) > 1) maxInUnit = maxInUnit / med.packRatio;
             else if (unit === med.subUnit && (med.subRatio || 1) > 1) maxInUnit = maxInUnit / med.subRatio;
-            maxInUnit = Math.round(maxInUnit * 1000) / 1000;
+            maxInUnit = Math.floor((maxInUnit + 1e-9) * 1000) / 1000;
 
             alert(`Tồn kho không đủ! Thuốc [${med.name}] hiện chỉ còn ${currentStock} ${med.baseUnit}. Đã thêm vào phiếu ${alreadyInDraftUnits} ${med.baseUnit}.\n\nBạn chỉ có thể xuất thêm tối đa ${AppUtils.formatNumber(maxInUnit)} ${unit}.`);
             return;

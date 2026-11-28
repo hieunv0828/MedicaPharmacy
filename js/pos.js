@@ -27,7 +27,9 @@ const POSModule = {
     currentPreviewOrder: null,
 
     cancelPendingCheckoutOrderIfAny() {
-        if (this.pendingCheckoutOrder && this.pendingCheckoutOrder.id) {
+        // Chỉ hoàn nguyên khi đơn chờ vẫn gắn với giỏ hàng hiện tại (chưa detach sang khách mới) và không đang lưu ngầm
+        if (this.isSavingOrder) return;
+        if (this.pendingCheckoutOrder && this.pendingCheckoutOrder.id && !this.pendingCheckoutOrder._detachedFromCart) {
             try {
                 Store.cancelOrder(this.pendingCheckoutOrder.id, 'Hủy đơn do thu ngân thay đổi giỏ hàng sau khi lưu máy chủ thất bại');
             } catch (e) {
@@ -92,7 +94,13 @@ const POSModule = {
             discountInput.addEventListener('input', (e) => {
                 if (this.isCheckingOut) return;
                 this.cancelPendingCheckoutOrderIfAny();
-                const val = parseFloat(e.target.value.replace(/[^0-9]/g, '')) || 0;
+                const subTotal = this.calculateSubTotal();
+                let val = parseFloat(e.target.value.replace(/[^0-9]/g, '')) || 0;
+                if (val < 0) val = 0;
+                if (val > subTotal) {
+                    val = subTotal;
+                    e.target.value = val;
+                }
                 this.discount = val;
                 this.updateTotals();
             });
@@ -222,7 +230,7 @@ const POSModule = {
         if (medicines.length === 0) {
             resultsEl.innerHTML = `
                 <div class="p-4 text-center text-sm text-slate-500">
-                    Không tìm thấy thuốc nào khớp với "<b>${query}</b>"
+                    Không tìm thấy thuốc nào khớp với "<b>${AppUtils.escapeHtml(query)}</b>"
                 </div>
             `;
             resultsEl.classList.remove('hidden');
@@ -235,25 +243,31 @@ const POSModule = {
             const isOutOfStock = stockStatus.status === 'out_of_stock';
             const priceBox = AppUtils.formatVND(m.priceBox);
             const priceBase = AppUtils.formatVND(m.priceBase);
+            const safeId = AppUtils.escapeHtml(m.id);
+            const safeName = AppUtils.escapeHtml(m.name);
+            const safeIng = AppUtils.escapeHtml(m.activeIngredient || '');
+            const safeBatch = AppUtils.escapeHtml(m.batchNo || '---');
+            const safePack = AppUtils.escapeHtml(m.packUnit || 'Hộp');
+            const safeBase = AppUtils.escapeHtml(m.baseUnit || '');
 
             html += `
-                <div onclick="POSModule.addToCart('${m.id}')" 
+                <div onclick="POSModule.addToCart('${safeId}')" 
                      data-med-index="${idx}"
                      class="pos-med-search-item p-2.5 hover:bg-emerald-50 transition border-b border-slate-100 cursor-pointer flex items-center justify-between group ${isOutOfStock ? 'opacity-60 bg-slate-50' : ''}">
                     <div>
                         <div class="font-bold text-slate-800 text-sm group-hover:text-emerald-700 flex items-center gap-2 flex-wrap">
-                            <span class="font-mono text-xs font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">${m.id}</span>
-                            <span>${m.name}</span>
+                            <span class="font-mono text-xs font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">${safeId}</span>
+                            <span>${safeName}</span>
                             ${isOutOfStock ? '<span class="text-[10px] bg-rose-100 text-rose-700 font-semibold px-1.5 py-0.5 rounded">Hết hàng</span>' : ''}
                         </div>
-                        <div class="text-xs text-slate-500 line-clamp-1 italic">${m.activeIngredient || ''}</div>
+                        <div class="text-xs text-slate-500 line-clamp-1 italic">${safeIng}</div>
                         <div class="text-[11px] text-slate-400 mt-0.5">
-                            Tồn kho: <span class="font-medium text-slate-700">${AppUtils.formatStockUnitsDisplay(m)}</span> | Lô: <span class="font-mono">${m.batchNo || '---'}</span> (HSD: ${AppUtils.formatDate(m.expiryDate)})
+                            Tồn kho: <span class="font-medium text-slate-700">${AppUtils.formatStockUnitsDisplay(m)}</span> | Lô: <span class="font-mono">${safeBatch}</span> (HSD: ${AppUtils.formatDate(m.expiryDate)})
                         </div>
                     </div>
                     <div class="text-right pl-3">
-                        <div class="font-bold text-emerald-700 text-sm">${priceBox} <span class="text-xs font-normal text-slate-500">/${m.packUnit || 'Hộp'}</span></div>
-                        <div class="text-[11px] text-slate-500">${priceBase} /${m.baseUnit}</div>
+                        <div class="font-bold text-emerald-700 text-sm">${priceBox} <span class="text-xs font-normal text-slate-500">/${safePack}</span></div>
+                        <div class="text-[11px] text-slate-500">${priceBase} /${safeBase}</div>
                     </div>
                 </div>
             `;
@@ -378,6 +392,23 @@ const POSModule = {
         return Math.round(maxInUnit * 1000) / 1000;
     },
 
+    getUnitPrice(med, unit) {
+        if (!med) return 0;
+        const packRatio = (med.packRatio && med.packRatio > 0) ? med.packRatio : 1;
+        const subRatio = (med.subRatio && med.subRatio > 0) ? med.subRatio : 1;
+        if (unit === med.packUnit) {
+            if (med.priceBox > 0) return med.priceBox;
+            if (packRatio > 1 && med.priceBase > 0) return Math.round(med.priceBase * packRatio);
+            return med.priceBase || 0;
+        }
+        if (unit === med.subUnit) {
+            if (med.priceSub > 0) return med.priceSub;
+            if (subRatio > 1 && med.priceBase > 0) return Math.round(med.priceBase * subRatio);
+            return med.priceBase || 0;
+        }
+        return med.priceBase || 0;
+    },
+
     // Thêm thuốc vào giỏ hàng
     addToCart(medicineId, defaultUnit = null) {
         if (this.isCheckingOut) return;
@@ -393,14 +424,20 @@ const POSModule = {
             searchInput.focus();
         }
 
-        // Đơn vị mặc định: ưu tiên hộp, nếu không có thì đơn vị cơ bản
-        let selectedUnit = defaultUnit || med.packUnit || med.baseUnit;
-        let unitPrice = med.priceBox || med.priceBase;
-        if (selectedUnit === med.subUnit && med.priceSub > 0) {
-            unitPrice = med.priceSub;
-        } else if (selectedUnit === med.baseUnit && med.priceBase > 0) {
-            unitPrice = med.priceBase;
+        // Đơn vị mặc định: nếu chưa cấu hình giá Hộp (priceBox=0) thì ưu tiên đơn vị có giá (Vỉ hoặc Viên)
+        let selectedUnit = defaultUnit;
+        if (!selectedUnit) {
+            if (med.packUnit && med.priceBox > 0) {
+                selectedUnit = med.packUnit;
+            } else if (med.subUnit && med.priceSub > 0) {
+                selectedUnit = med.subUnit;
+            } else if (med.baseUnit && med.priceBase > 0) {
+                selectedUnit = med.baseUnit;
+            } else {
+                selectedUnit = med.packUnit || med.baseUnit;
+            }
         }
+        const unitPrice = this.getUnitPrice(med, selectedUnit);
         const unitCostPrice = Store.getMedicineUnitCost(med, selectedUnit);
 
         // Kiểm tra xem mặt hàng cùng ID và cùng đơn vị đã có trong giỏ chưa
@@ -461,13 +498,7 @@ const POSModule = {
         if (!item || !med) return;
 
         item.unit = newUnit;
-        if (newUnit === med.packUnit) {
-            item.price = med.priceBox || med.priceBase;
-        } else if (newUnit === med.subUnit && med.priceSub > 0) {
-            item.price = med.priceSub;
-        } else {
-            item.price = med.priceBase;
-        }
+        item.price = this.getUnitPrice(med, newUnit);
         item.costPrice = Store.getMedicineUnitCost(med, newUnit);
 
         // Kiểm tra lại tồn kho tối đa sau khi đổi đơn vị
@@ -556,21 +587,44 @@ const POSModule = {
         this.renderCart();
     },
 
+    _resetCartState() {
+        this.cart = [];
+        this.discount = 0;
+        this.pointsUsed = 0;
+        this.customerCash = 0;
+        this.selectedCustomerId = '';
+        this.customerSearchResultsList = [];
+        this.customerSearchHighlightedIndex = -1;
+        const discEl = document.getElementById('pos-discount-input');
+        if (discEl) discEl.value = 0;
+        const ptsInput = document.getElementById('pos-points-used-input');
+        if (ptsInput) ptsInput.value = 0;
+        const ptsText = document.getElementById('pos-points-discount-text');
+        if (ptsText) {
+            ptsText.innerText = '-0 đ';
+            ptsText.className = 'font-bold text-slate-400';
+        }
+        const cashEl = document.getElementById('pos-cash-received');
+        if (cashEl) cashEl.value = '';
+        const nameEl = document.getElementById('pos-customer-name');
+        if (nameEl) nameEl.value = '';
+        const phoneEl = document.getElementById('pos-customer-phone');
+        if (phoneEl) phoneEl.value = '';
+        const noteEl = document.getElementById('pos-customer-note');
+        if (noteEl) noteEl.value = '';
+        document.getElementById('pos-clear-customer-btn')?.classList.add('hidden');
+        document.getElementById('pos-customer-search-results')?.classList.add('hidden');
+        this.renderCart();
+        this.updatePointsPreview();
+    },
+
     // Xóa trắng toàn bộ giỏ hàng
     clearCart() {
         if (this.isCheckingOut) return;
         if (this.cart.length === 0) return;
         if (confirm('Bạn có muốn xóa toàn bộ giỏ hàng hiện tại?')) {
             this.cancelPendingCheckoutOrderIfAny();
-            this.cart = [];
-            this.discount = 0;
-            this.customerCash = 0;
-            document.getElementById('pos-discount-input').value = 0;
-            document.getElementById('pos-cash-received').value = '';
-            document.getElementById('pos-customer-name').value = '';
-            document.getElementById('pos-customer-phone').value = '';
-            document.getElementById('pos-customer-note').value = '';
-            this.renderCart();
+            this._resetCartState();
         }
     },
 
@@ -734,8 +788,8 @@ const POSModule = {
                 <tr class="border-b border-slate-100 hover:bg-slate-50 transition text-sm">
                     <td class="py-2.5 px-2 text-center text-slate-400 text-xs">${idx + 1}</td>
                     <td class="py-2.5 px-2">
-                        <div class="font-bold text-slate-800">${item.medicineName}</div>
-                        <input type="text" value="${item.usage || ''}" 
+                        <div class="font-bold text-slate-800">${AppUtils.escapeHtml(item.medicineName)}</div>
+                        <input type="text" value="${AppUtils.escapeHtml(item.usage || '')}" 
                                onchange="POSModule.setItemUsage(${idx}, this.value)"
                                placeholder="Ghi chú liều dùng cho bệnh nhân..."
                                class="w-full text-xs text-slate-600 bg-amber-50/60 border border-amber-200 rounded px-2 py-0.5 mt-1 focus:ring-1 focus:ring-emerald-500 focus:bg-white transition" />
@@ -743,9 +797,9 @@ const POSModule = {
                     <td class="py-2.5 px-2">
                         <select onchange="POSModule.changeItemUnit(${idx}, this.value)" 
                                 class="text-xs font-semibold bg-slate-100 border border-slate-300 rounded px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-emerald-500">
-                            ${unitOptions || `<option>${item.unit}</option>`}
+                            ${unitOptions || `<option>${AppUtils.escapeHtml(item.unit)}</option>`}
                         </select>
-                        <div class="text-[10px] text-slate-400 mt-0.5">Tồn: <span class="font-bold text-slate-600">${maxQty}</span> ${item.unit}</div>
+                        <div class="text-[10px] text-slate-400 mt-0.5">Tồn: <span class="font-bold text-slate-600">${maxQty}</span> ${AppUtils.escapeHtml(item.unit)}</div>
                     </td>
                     <td class="py-2.5 px-2">
                         <div class="flex items-center justify-center border border-slate-200 rounded-lg overflow-hidden w-24 bg-white">
@@ -853,8 +907,41 @@ const POSModule = {
         }
     },
 
-    updateTotals() {
+    _clampDiscountsAndPoints() {
         const subTotal = this.calculateSubTotal();
+        if ((this.discount || 0) < 0) {
+            this.discount = 0;
+        }
+        if ((this.discount || 0) > subTotal) {
+            this.discount = subTotal;
+            const discEl = document.getElementById('pos-discount-input');
+            if (discEl && discEl.value != this.discount) discEl.value = this.discount;
+        }
+
+        const maxMoneyCanDiscount = Math.max(0, subTotal - (this.discount || 0));
+        let maxPointsAllowed = Math.floor(maxMoneyCanDiscount / this.POINT_VALUE);
+
+        const phone = document.getElementById('pos-customer-phone')?.value.trim();
+        if (phone) {
+            const cust = Store.getCustomerByPhone(phone);
+            if (cust && typeof cust.points === 'number') {
+                maxPointsAllowed = Math.min(maxPointsAllowed, Math.max(0, cust.points));
+            }
+        }
+
+        if ((this.pointsUsed || 0) < 0) {
+            this.pointsUsed = 0;
+        }
+        if ((this.pointsUsed || 0) > maxPointsAllowed) {
+            this.pointsUsed = maxPointsAllowed;
+            const ptsEl = document.getElementById('pos-points-used-input');
+            if (ptsEl && ptsEl.value != this.pointsUsed) ptsEl.value = this.pointsUsed;
+        }
+        return subTotal;
+    },
+
+    updateTotals() {
+        const subTotal = this._clampDiscountsAndPoints();
         const totalAmount = this.calculateTotalAmount();
         const pointsDiscount = this.calculatePointsDiscount();
 
@@ -1299,8 +1386,8 @@ const POSModule = {
     async checkout(shouldPrint = true) {
         if (this.isCheckingOut) return;
 
-        // 1. Nếu đang có đơn hàng chờ lưu lại từ lần trước thất bại -> Chỉ thử gửi lưu lại đơn này (không kiểm tra tồn lại vì tồn đã trừ khi tạo đơn)
-        if (this.pendingCheckoutOrder && this.pendingCheckoutOrder.id) {
+        // 1. Chỉ thử gửi lưu lại đơn hàng chờ khi giỏ hàng hiện tại đang trống (tránh chặn đơn mới của khách kế tiếp)
+        if (this.cart.length === 0 && this.pendingCheckoutOrder && this.pendingCheckoutOrder.id) {
             const savedOrder = this.pendingCheckoutOrder;
             this.isCheckingOut = true;
             this.setCustomerFieldsDisabled(true);
@@ -1431,6 +1518,7 @@ const POSModule = {
             }
 
             // 2. Reset giỏ hàng và form bán hàng ngay để thu ngân phục vụ khách kế tiếp
+            savedOrder._detachedFromCart = true;
             this.resetAfterCheckout(false);
 
             // 3. Tiến trình lưu lên máy chủ chạy ngầm song song (không block UI)
@@ -1510,30 +1598,10 @@ const POSModule = {
     resetAfterCheckout(clearPending = true) {
         if (clearPending) {
             this.pendingCheckoutOrder = null;
+        } else if (this.pendingCheckoutOrder) {
+            this.pendingCheckoutOrder._detachedFromCart = true;
         }
-        this.cart = [];
-        this.discount = 0;
-        this.pointsUsed = 0;
-        this.customerCash = 0;
-        this.selectedCustomerId = '';
-        this.customerSearchResultsList = [];
-        this.customerSearchHighlightedIndex = -1;
-        document.getElementById('pos-discount-input').value = 0;
-        const ptsInput = document.getElementById('pos-points-used-input');
-        if (ptsInput) ptsInput.value = 0;
-        const ptsText = document.getElementById('pos-points-discount-text');
-        if (ptsText) {
-            ptsText.innerText = '-0 đ';
-            ptsText.className = 'font-bold text-slate-400';
-        }
-        document.getElementById('pos-cash-received').value = '';
-        document.getElementById('pos-customer-name').value = '';
-        document.getElementById('pos-customer-phone').value = '';
-        document.getElementById('pos-customer-note').value = '';
-        document.getElementById('pos-clear-customer-btn')?.classList.add('hidden');
-        document.getElementById('pos-customer-search-results')?.classList.add('hidden');
-        this.renderCart();
-        this.updatePointsPreview();
+        this._resetCartState();
         document.getElementById('pos-search-input')?.focus();
     },
 

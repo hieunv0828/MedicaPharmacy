@@ -247,28 +247,67 @@ const ReportsModule = {
         return null;
     },
 
+    _toVnDateStr(dateInput) {
+        if (!dateInput) return '';
+        const str = String(dateInput).trim();
+        if (/^\d{4}-\d{2}-\d{2}T.*([+-]07:?00)$/.test(str)) {
+            return str.slice(0, 10);
+        }
+        if (/Z$|[+-]\d{2}:?\d{2}$/.test(str)) {
+            const d = new Date(str);
+            if (!isNaN(d.getTime())) {
+                const vn = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+                return `${vn.getUTCFullYear()}-${String(vn.getUTCMonth() + 1).padStart(2, '0')}-${String(vn.getUTCDate()).padStart(2, '0')}`;
+            }
+        }
+        if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+        const d = new Date(str);
+        if (isNaN(d.getTime())) return '';
+        const vn = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+        return `${vn.getUTCFullYear()}-${String(vn.getUTCMonth() + 1).padStart(2, '0')}-${String(vn.getUTCDate()).padStart(2, '0')}`;
+    },
+
+    _isSupplierRefundReceipt(v) {
+        if (!v) return false;
+        const cat = String(v.category || '').toLowerCase();
+        const reason = String(v.reason || '').toLowerCase();
+        const vId = String(v.id || '').toUpperCase();
+        const refId = String(v.refId || '').toUpperCase();
+        return cat.includes('ncc hoàn trả') ||
+            cat.includes('hoàn trả hàng nhà cung cấp') ||
+            cat.includes('trả hàng ncc') ||
+            reason.includes('hoàn trả hàng nhập') ||
+            reason.includes('xuất trả hàng ncc') ||
+            vId.startsWith('PTTHN') ||
+            refId.startsWith('THN') ||
+            refId.startsWith('PTH');
+    },
+
     // Lấy danh sách phiếu chi hoàn tiền khách trả hàng trong khoảng thời gian
     // (prefix = 'YYYY-MM' hoặc 'YYYY-MM-DD'; hoặc truyền startDate/endDate để lấy theo khoảng ngày)
     // Đồng thời chống trừ tiền 2 lần: một lần trả hàng có thể bị sinh 2 phiếu chi
     // (returnOrderItems: refId = HD..., syncOrdersAndStockInsToVouchers: refId = RETURN_...)
     _collectRefundVouchers(prefix, startDate, endDate) {
         const allVouchers = (typeof Store.getVouchers === 'function') ? (Store.getVouchers() || []) : [];
-        const isRefund = (v) => !v.isCancelled &&
-            v.type === 'payment' &&
-            (
-                (v.category && (v.category.includes('trả khách') || v.category.includes('trả lại hàng'))) ||
-                (v.reason && (v.reason.includes('trả khách') || v.reason.includes('trả lại hàng'))) ||
-                (v.id && v.id.startsWith('TTTH'))
-            );
+        const isRefund = (v) => {
+            if (!v || v.isCancelled || v.isAccounting === false || v.type !== 'payment') return false;
+            const cat = String(v.category || '').toLowerCase();
+            const reason = String(v.reason || '').toLowerCase();
+            const vId = String(v.id || '').toUpperCase();
+            return cat.includes('trả khách') ||
+                cat.includes('trả lại hàng') ||
+                reason.includes('trả khách') ||
+                reason.includes('trả lại hàng') ||
+                vId.startsWith('TTTH');
+        };
 
         const inRange = (v) => {
-            const d = String(v.createdAt || '');
-            if (!d) return false;
+            const day = this._toVnDateStr(v.createdAt);
+            if (!day) return false;
             if (startDate && endDate) {
-                const day = d.slice(0, 10);
                 return day >= startDate && day <= endDate;
             }
-            return d.startsWith(prefix);
+            return day.startsWith(prefix);
         };
 
         const candidates = allVouchers.filter(v => isRefund(v) && inRange(v));
@@ -332,14 +371,12 @@ const ReportsModule = {
         const monthPrefix = `${year}-${String(month).padStart(2, '0')}`;
 
         // Lọc các đơn trong tháng và KHÔNG bị hủy (bỏ qua đơn trả hàng vì đã khấu trừ từ Sổ Quỹ)
-        const monthOrders = allOrders.filter(o => 
-            !o.isCancelled && 
-            !o.isReturn &&
-            o.type !== 'return' &&
-            o.orderType !== 'return' &&
-            o.createdAt && 
-            o.createdAt.startsWith(monthPrefix)
-        );
+        const monthOrders = allOrders.filter(o => {
+            if (o.isCancelled || o.isReturn || o.type === 'return' || o.orderType === 'return' || !o.createdAt) {
+                return false;
+            }
+            return this._toVnDateStr(o.createdAt).startsWith(monthPrefix);
+        });
 
         let totalRevenue = 0;
         let cashRevenue = 0;
@@ -429,8 +466,8 @@ const ReportsModule = {
             }
             totalCost += orderCost;
 
-            // Đưa vào ngày tương ứng (Gross ban đầu, sẽ giảm trừ từ các phiếu trả hàng tập trung bên dưới)
-            const orderDateStr = o.createdAt.slice(0, 10);
+            // Đưa vào ngày tương ứng theo giờ Việt Nam (Gross ban đầu, sẽ giảm trừ từ các phiếu trả hàng tập trung bên dưới)
+            const orderDateStr = this._toVnDateStr(o.createdAt);
             if (dailyMap[orderDateStr]) {
                 dailyMap[orderDateStr].orderCount += 1;
                 dailyMap[orderDateStr].totalRevenue += rawAmount;
@@ -472,7 +509,7 @@ const ReportsModule = {
             const vCost = this._returnCostOfVoucher(v) || 0;
             totalCustomerReturnCost += vCost;
 
-            const dateStr = v.createdAt.slice(0, 10);
+            const dateStr = this._toVnDateStr(v.createdAt);
             if (dailyMap[dateStr]) {
                 dailyMap[dateStr].customerRefund = (dailyMap[dateStr].customerRefund || 0) + amt;
                 dailyMap[dateStr].customerReturnCost = (dailyMap[dateStr].customerReturnCost || 0) + vCost;
@@ -487,22 +524,23 @@ const ReportsModule = {
         });
 
         // Áp dụng khoản giảm trừ doanh thu và tiền vốn do khách trả hàng vào từng ngày
+        // Không kẹp Math.max(0) để tổng các ngày khớp 100% với tổng tháng và cash + transfer = total
         Object.values(dailyMap).forEach(d => {
             const refund = d.customerRefund || 0;
             const returnCost = d.customerReturnCost || 0;
             d.grossRevenue = Math.round(d.totalRevenue);
             d.grossCost = Math.round(d.totalCost);
-            d.totalRevenue = Math.round(Math.max(0, d.totalRevenue - refund));
-            d.totalCost = Math.round(Math.max(0, d.totalCost - returnCost));
-            d.cashRevenue = Math.round(Math.max(0, d.cashRevenue - (d.cashRefund || 0)));
-            d.transferRevenue = Math.round(Math.max(0, d.transferRevenue - (d.transferRefund || 0)));
+            d.totalRevenue = Math.round(d.totalRevenue - refund);
+            d.totalCost = Math.round(d.totalCost - returnCost);
+            d.cashRevenue = Math.round(d.cashRevenue - (d.cashRefund || 0));
+            d.transferRevenue = Math.round(d.transferRevenue - (d.transferRefund || 0));
             d.profit = Math.round(d.totalRevenue - d.totalCost);
         });
 
-        totalRevenue = Math.round(Math.max(0, grossRevenue - totalCustomerRefund));
-        totalCost = Math.round(Math.max(0, grossCost - totalCustomerReturnCost));
-        cashRevenue = Math.round(Math.max(0, cashRevenue - cashCustomerRefund));
-        transferRevenue = Math.round(Math.max(0, transferRevenue - transferCustomerRefund));
+        totalRevenue = Math.round(grossRevenue - totalCustomerRefund);
+        totalCost = Math.round(grossCost - totalCustomerReturnCost);
+        cashRevenue = Math.round(cashRevenue - cashCustomerRefund);
+        transferRevenue = Math.round(transferRevenue - transferCustomerRefund);
         const grossProfit = Math.round(totalRevenue - totalCost);
         const profitMargin = totalRevenue > 0 ? ((grossProfit / totalRevenue) * 100).toFixed(1) : 0;
         const avgOrderValue = monthOrders.length > 0 ? Math.round(totalRevenue / monthOrders.length) : 0;
@@ -512,7 +550,7 @@ const ReportsModule = {
             v.isAccounting !== false && 
             !v.isCancelled &&
             v.createdAt && 
-            v.createdAt.startsWith(monthPrefix)
+            this._toVnDateStr(v.createdAt).startsWith(monthPrefix)
         );
 
         let operatingExpenses = 0;
@@ -540,7 +578,7 @@ const ReportsModule = {
                 if (cat.includes('tiền khách trả') || cat.includes('tiền bán thuốc') || vId.startsWith('TTHD')) {
                     return;
                 }
-                if (cat.includes('ncc hoàn trả') || vId.startsWith('PTTHN')) {
+                if (this._isSupplierRefundReceipt(v)) {
                     return;
                 }
                 otherIncome += amt;
@@ -642,7 +680,7 @@ const ReportsModule = {
             o.type !== 'return' && 
             o.orderType !== 'return' && 
             o.createdAt && 
-            o.createdAt.startsWith(dateStr)
+            this._toVnDateStr(o.createdAt) === dateStr
         );
 
         // Sắp xếp đơn theo thời gian mới nhất lên đầu
@@ -1566,16 +1604,14 @@ const ReportsModule = {
         const allOrders = Store.getOrders();
         const allVouchers = (typeof Store.getVouchers === 'function') ? Store.getVouchers() : [];
 
-        // Lọc hóa đơn trong khoảng ngày
-        const orders = allOrders.filter(o => 
-            !o.isCancelled && 
-            !o.isReturn &&
-            o.type !== 'return' &&
-            o.orderType !== 'return' &&
-            o.createdAt &&
-            o.createdAt.slice(0, 10) >= startDate &&
-            o.createdAt.slice(0, 10) <= endDate
-        );
+        // Lọc hóa đơn trong khoảng ngày (theo giờ Việt Nam)
+        const orders = allOrders.filter(o => {
+            if (o.isCancelled || o.isReturn || o.type === 'return' || o.orderType === 'return' || !o.createdAt) {
+                return false;
+            }
+            const vnDay = this._toVnDateStr(o.createdAt);
+            return vnDay >= startDate && vnDay <= endDate;
+        });
 
         let grossSales = 0;       // Doanh thu bán hàng (1)
         let orderDiscount = 0;    // Chiết khấu hóa đơn (2.1)
@@ -1639,13 +1675,11 @@ const ReportsModule = {
         const grossProfit = netRevenue - netCost;
 
         // 6. Chi phí (6): Phân loại chi tiết từ Sổ Quỹ
-        const periodVouchers = allVouchers.filter(v => 
-            v.isAccounting !== false && 
-            !v.isCancelled &&
-            v.createdAt &&
-            v.createdAt.slice(0, 10) >= startDate &&
-            v.createdAt.slice(0, 10) <= endDate
-        );
+        const periodVouchers = allVouchers.filter(v => {
+            if (v.isAccounting === false || v.isCancelled || !v.createdAt) return false;
+            const vnDay = this._toVnDateStr(v.createdAt);
+            return vnDay >= startDate && vnDay <= endDate;
+        });
 
         const expenseCategoriesMap = {};
         let totalExpenses = 0;
@@ -1678,7 +1712,7 @@ const ReportsModule = {
                 if (cat.toLowerCase().includes('tiền khách trả') || cat.toLowerCase().includes('tiền bán thuốc') || vId.startsWith('TTHD')) {
                     return;
                 }
-                if (cat.toLowerCase().includes('ncc hoàn trả') || vId.startsWith('PTTHN')) {
+                if (this._isSupplierRefundReceipt(v)) {
                     return;
                 }
 

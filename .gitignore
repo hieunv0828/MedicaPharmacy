@@ -7,6 +7,7 @@ tools/*.log
 test_*.txt
 test_*.html
 tests/*-results.json
+tests/full-test-report.json
 
 # External large binaries (can be downloaded when setting up remote tunnel)
 tools/cloudflared.exe

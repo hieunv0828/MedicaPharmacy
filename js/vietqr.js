@@ -58,16 +58,31 @@ const VietQRService = {
         return `https://img.vietqr.io/image/${bankBin}-${cleanAccountNo}-${template}.png?amount=${roundedAmount}&addInfo=${cleanDesc}&accountName=${cleanName}`;
     },
 
+    _toUtf8Bytes(str) {
+        str = String(str || '');
+        if (typeof TextEncoder !== 'undefined') {
+            return Array.from(new TextEncoder().encode(str));
+        }
+        const utf8 = unescape(encodeURIComponent(str));
+        const bytes = [];
+        for (let i = 0; i < utf8.length; i++) {
+            bytes.push(utf8.charCodeAt(i));
+        }
+        return bytes;
+    },
+
     /**
      * Tạo chuỗi EMVCo Napas 247 chuẩn quốc tế để tạo QR offline bằng qrcodejs
      */
     generateEMVCoPayload({ bankBin, accountNo, amount, description }) {
         if (!bankBin || !accountNo) return '';
+        const self = this;
 
-        // Hàm format TLV (Tag-Length-Value)
+        // Hàm format TLV (Tag-Length-Value) chuẩn EMVCo tính độ dài theo byte UTF-8
         function tlv(tag, val) {
             val = String(val || '');
-            const len = val.length < 10 ? '0' + val.length : String(val.length);
+            const byteLen = self._toUtf8Bytes(val).length;
+            const len = byteLen < 10 ? '0' + byteLen : String(byteLen);
             return tag + len + val;
         }
 
@@ -106,10 +121,10 @@ const VietQRService = {
     },
 
     computeCRC16(str) {
+        const bytes = this._toUtf8Bytes(str);
         let crc = 0xFFFF;
-        for (let i = 0; i < str.length; i++) {
-            let c = str.charCodeAt(i);
-            crc ^= (c << 8);
+        for (let i = 0; i < bytes.length; i++) {
+            crc ^= (bytes[i] << 8);
             for (let j = 0; j < 8; j++) {
                 if ((crc & 0x8000) !== 0) {
                     crc = ((crc << 1) ^ 0x1021) & 0xFFFF;

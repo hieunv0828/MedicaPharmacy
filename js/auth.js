@@ -345,7 +345,11 @@ window.AuthModule = {
     saveCurrentUser() {
         if (!this.currentUser) return;
         try {
-            const data = JSON.stringify(this.currentUser);
+            // Không lưu mật khẩu plaintext vào localStorage / sessionStorage / Cookie
+            const safeSessionUser = Object.assign({}, this.currentUser);
+            delete safeSessionUser.password;
+            delete safeSessionUser.passwords;
+            const data = JSON.stringify(safeSessionUser);
             localStorage.setItem(this.STORAGE_KEY, data);
             sessionStorage.setItem(this.STORAGE_KEY, data);
             this.setCookie(this.STORAGE_KEY, data, 30);
